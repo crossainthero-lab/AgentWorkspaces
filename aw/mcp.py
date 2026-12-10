@@ -113,6 +113,15 @@ TOOLS = [
        ["text"]),
     _t("keyboard_key", "Press a key or chord, e.g. 'Return', 'ctrl+a', 'ctrl+s', 'alt+F4', 'ctrl+shift+t', 'Tab'.",
        {"combo": {"type": "string"}}, ["combo"]),
+    _t("game_step", "Hold keys and mouse buttons together, send relative mouse deltas for an app "
+       "that captures its own pointer, then release everything. Optionally return a screenshot.",
+       {"keys": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
+        "buttons": {"type": "array", "items": BTN, "maxItems": 5},
+        "dx": {"type": "number", "minimum": -4096, "maximum": 4096},
+        "dy": {"type": "number", "minimum": -4096, "maximum": 4096},
+        "duration_ms": {"type": "integer", "minimum": 0, "maximum": 1000},
+        "screenshot": {"type": "boolean", "description": "Return resulting frame (default true)."},
+        "max_width": {"type": "integer", "minimum": 1, "maximum": 4096}}),
     _t("get_clipboard", "Read the workspace's OWN clipboard text (never the user's clipboard)."),
     _t("set_clipboard", "Set the workspace's OWN clipboard text (never the user's clipboard).",
        {"text": {"type": "string"}}, ["text"]),
@@ -367,6 +376,15 @@ class Server:
             return mcp_ext.call(c, name, a, ws)
         if name == "launch_app":
             return self._launch(ws, a)
+        if name == "game_step":
+            width = a.get("max_width", 960)
+            if type(width) is not int or not 1 <= width <= 4096:
+                raise ApiError("E_BAD_ARGS", "max_width must be an integer from 1 to 4096")
+            params = {k: a[k] for k in ("keys", "buttons", "dx", "dy", "duration_ms") if k in a}
+            c.call("input.game_step", workspace=ws, **params, **ck)
+            if a.get("screenshot", True):
+                return self._shot_parts(self._shot(ws, {"max_width": width}, want_file=False), prefix="game step complete; ")
+            return self._text("game step complete; all inputs released")
         if name == "double_click":
             a = dict(a, count=2)
             name = "mouse_click"

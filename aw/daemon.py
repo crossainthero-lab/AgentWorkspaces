@@ -29,10 +29,11 @@ from . import wl
 from .windows import WindowError
 from .browser_api import BrowserAPI
 from .policy_ext import POLICY_EXT
+from .game_input import parse_step, execute_step
 
 auth.POLICY.update(POLICY_EXT)
 
-INPUT_METHODS = {"input.move", "input.click", "input.drag", "input.type", "input.key", "input.scroll",
+INPUT_METHODS = {"input.move", "input.click", "input.drag", "input.type", "input.key", "input.scroll", "input.game_step",
                  "window.action", "window.move", "window.resize", "window.set_geometry", "clipboard.set"}
 
 
@@ -548,7 +549,9 @@ class Daemon:
 
     def _input(self, method: str, p, pr: Optional[Principal] = None):
         ws = self._ws(p)
+        epoch = ws.input_epoch if method == "input.game_step" else None
         actor = self._guard_input(ws, p, pr)
+        step = parse_step(p) if method == "input.game_step" else None
         s = self._session(ws)
         kind = method.split(".", 1)[1]
         wres = None
@@ -564,6 +567,12 @@ class Daemon:
             s.key(str(p["combo"]))
         elif method == "input.scroll":
             s.scroll(float(p.get("dx", 0)), float(p.get("dy", 0)), p.get("x"), p.get("y"))
+        elif method == "input.game_step":
+            def cancelled():
+                return (not s.alive or ws.state != "running" or ws.input_epoch != epoch
+                        or (actor == "agent" and ws.input_mode == "manual"))
+            if not execute_step(s, step, cancelled):
+                raise ManagerError("E_PAUSED", "game step interrupted by takeover or workspace state change")
         elif method == "window.action":
             wres = self.mgr.winmgr(ws).action(int(p["window"]), p["action"])
             kind = "window." + p["action"]
