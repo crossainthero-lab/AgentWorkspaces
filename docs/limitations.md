@@ -16,3 +16,5 @@
 * **Daemon restarts** keep workspaces running and re-adopt them (metadata is under `$XDG_RUNTIME_DIR`, so they do not survive logout or reboot). Tested with a SIGKILLed daemon and real compositors and apps. A crashed compositor is not restarted automatically: `workspace.start` recovers it.
 * **Gnotch**: the API (docs/api.md) was written to the stated needs; I did not run Gnotch against it.
 * **The second (remote) test machine** was unreachable when I tried to run the unit tests there (SSH connection timeout); all test runs were on the workstation.
+
+* **Experimental game controls**: relative motion and bounded simultaneous key/button holds are available via `game_step`. The GTK viewer still lacks manual pointer capture. SDL, Steam, Garry's Mod, game camera motion with XWayland pointer constraints, and gameplay performance remain untested. See [gaming.md](gaming.md).

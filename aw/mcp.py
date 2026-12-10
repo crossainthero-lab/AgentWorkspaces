@@ -116,7 +116,7 @@ TOOLS = [
     _t("game_step", "Hold keys and mouse buttons together, send relative mouse deltas for an app "
        "that captures its own pointer, then release everything. Optionally return a screenshot.",
        {"keys": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
-        "buttons": {"type": "array", "items": BTN, "maxItems": 5},
+        "buttons": {"type": "array", "items": {"type": "string", "enum": ["left", "right", "middle", "back", "forward"]}, "maxItems": 5},
         "dx": {"type": "number", "minimum": -4096, "maximum": 4096},
         "dy": {"type": "number", "minimum": -4096, "maximum": 4096},
         "duration_ms": {"type": "integer", "minimum": 0, "maximum": 1000},
