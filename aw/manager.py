@@ -125,6 +125,7 @@ class Workspace:
         self.memory_max: Optional[str] = kw.get("memory_max")
         self.state: str = kw.get("state", "stopped")
         self.input_mode: str = kw.get("input_mode", "agent")   # agent | manual (human takeover)
+        self.input_epoch = 0  # cancel in-flight game input on mode changes
         self.compositor_pid: Optional[int] = kw.get("compositor_pid")
         self.compositor_start: Optional[str] = kw.get("compositor_start")
         self.x_display: Optional[str] = kw.get("x_display")
@@ -613,6 +614,8 @@ echo "$DISPLAY" > {shlex.quote(ws.dir)}/display.tmp && mv {shlex.quote(ws.dir)}/
             raise ManagerError("E_BAD_MODE", "mode must be agent|manual")
         with self.lock:
             changed = ws.input_mode != mode
+            if changed:
+                ws.input_epoch += 1
             ws.input_mode = mode
             ws.takeover_reason = reason if mode == "manual" else ""
             self._save(ws)

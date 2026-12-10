@@ -67,6 +67,7 @@ POLICY: Dict[str, Tuple[str, Optional[str]]] = {
     "window.list": ("ws", "windows"), "window.action": ("ws", "windows"),
     "input.move": ("ws", "input"), "input.click": ("ws", "input"), "input.drag": ("ws", "input"),
     "input.type": ("ws", "input"), "input.key": ("ws", "input"), "input.scroll": ("ws", "input"),
+    "input.game_step": ("ws", "input"),
     "clipboard.get": ("ws", "clipboard"), "clipboard.set": ("ws", "clipboard"),
     "approval.request": ("ws", "approval"), "approval.list": ("list", "read"), "approval.get": ("list", "read"),
     "approval.resolve": ("global", None),

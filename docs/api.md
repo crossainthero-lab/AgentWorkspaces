@@ -298,3 +298,7 @@ event stream (you may still send requests on it). Each event:
 
 D-Bus is intentionally not offered in v2: a socket needs no bus name ownership, works before the session bus
 exists, and is trivial to consume from GJS (`Gio.SocketClient`) and from any language.
+
+### Experimental game input
+
+`input.game_step {workspace, keys?, buttons?, dx?, dy?, duration_ms?}` uses the existing workspace input scope. It sends relative Wayland motion, holds multiple named keys and mouse buttons together for up to 1000 ms, then releases them. Manual takeover or a workspace state change cancels the action. No indefinite key holds are exposed. The game must request its own pointer constraints; the reported pointer position remains the last absolute position. MCP `game_step` can also return a screenshot (default 960 px wide); screenshot access is independently authorized. CLI: `agent-workspaces game-step games --keys w d --dx 80 --duration-ms 300`. See [gaming.md](gaming.md).

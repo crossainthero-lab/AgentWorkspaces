@@ -130,6 +130,10 @@ def build_parser() -> argparse.ArgumentParser:
     caller(dr)
     ty = sub.add_parser("type"); ws_arg(ty); ty.add_argument("text"); caller(ty)
     ky = sub.add_parser("key"); ws_arg(ky); ky.add_argument("combo"); caller(ky)
+    gs = sub.add_parser("game-step", help="bounded simultaneous holds and relative mouse movement"); ws_arg(gs)
+    gs.add_argument("--keys", nargs="*", default=[]); gs.add_argument("--buttons", nargs="*", default=[])
+    gs.add_argument("--dx", type=float, default=0); gs.add_argument("--dy", type=float, default=0)
+    gs.add_argument("--duration-ms", type=int, default=100); caller(gs)
     sc = sub.add_parser("scroll"); ws_arg(sc); sc.add_argument("dy", type=float)
     sc.add_argument("--dx", type=float, default=0); sc.add_argument("--at", help="x,y"); caller(sc)
     cb = sub.add_parser("clipboard"); ws_arg(cb); cb.add_argument("op", choices=["get", "set"])
@@ -463,6 +467,10 @@ def _run(args) -> int:
         return 0
     if cmd == "key":
         show(c.call("input.key", workspace=args.workspace, combo=args.combo, **kw), "ok")
+        return 0
+    if cmd == "game-step":
+        show(c.call("input.game_step", workspace=args.workspace, keys=args.keys, buttons=args.buttons,
+                    dx=args.dx, dy=args.dy, duration_ms=args.duration_ms, **kw), "ok; inputs released")
         return 0
     if cmd == "scroll":
         x = y = None
