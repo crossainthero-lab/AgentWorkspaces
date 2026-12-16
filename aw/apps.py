@@ -2,14 +2,14 @@
 "open my browser / a text editor / the file manager" without the user supplying a command.
 
 Pure functions, no daemon access. The result is only a list of argv arrays; launching goes through the
-daemon (`workspace.launch`) which builds the workspace-only environment.
+daemon (`workspace.launch`), which starts the program as the user in the agent's own workspace.
 """
 from __future__ import annotations
 
 import os
 import re
 import shlex
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 
 # Words an agent (or a user) uses, mapped to desktop-entry categories / MIME types.
 ROLES = {
@@ -35,8 +35,7 @@ PREFERRED = {
     "file manager": ("org.gnome.nautilus", "nautilus", "nemo", "thunar", "dolphin"),
     "calculator": ("org.gnome.calculator", "gnome-calculator", "kcalc"),
 }
-CHROMIUM_FLAGS = ["--ozone-platform=wayland", "--no-first-run", "--no-default-browser-check",
-                  "--password-store=basic"]
+CHROMIUM_FLAGS = ["--ozone-platform=wayland", "--no-first-run", "--no-default-browser-check"]
 FIELD_CODE = re.compile(r"%[a-zA-Z%]")
 
 
@@ -47,23 +46,20 @@ def _dirs() -> List[str]:
     return [os.path.join(d, "applications") for d in [data, *dirs] if d]
 
 
-def parse_desktop(path: str) -> Optional[Dict]:
+def parse_desktop_text(app_id: str, text: str) -> Optional[Dict]:
+    """The launchable application described by the contents of a .desktop file, or None."""
     entry: Dict[str, str] = {}
     section = None
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if line.startswith("["):
-                    section = line
-                    continue
-                if section != "[Desktop Entry]" or "=" not in line or line.startswith("#"):
-                    continue
-                k, _, v = line.partition("=")
-                if "[" not in k:                       # skip localised keys
-                    entry[k.strip()] = v.strip()
-    except OSError:
-        return None
+    for line in text.split("\n"):
+        line = line.strip()
+        if line.startswith("["):
+            section = line
+            continue
+        if section != "[Desktop Entry]" or "=" not in line or line.startswith("#"):
+            continue
+        k, _, v = line.partition("=")
+        if "[" not in k:                       # skip localised keys
+            entry[k.strip()] = v.strip()
     if entry.get("Type") != "Application" or entry.get("NoDisplay") == "true" or entry.get("Hidden") == "true":
         return None
     if entry.get("Terminal") == "true" or not entry.get("Exec") or not entry.get("Name"):
@@ -74,33 +70,51 @@ def parse_desktop(path: str) -> Optional[Dict]:
         return None
     if not argv:
         return None
-    return {"id": os.path.basename(path)[:-len(".desktop")], "name": entry["Name"], "argv": argv,
+    return {"id": app_id, "name": entry["Name"], "argv": argv,
             "categories": [c for c in entry.get("Categories", "").split(";") if c],
             "comment": entry.get("Comment", ""), "icon": entry.get("Icon", ""), "mime": [m for m in entry.get("MimeType", "").split(";") if m]}
 
 
-def list_apps(deny: Optional[List[str]] = None, dirs: Optional[List[str]] = None) -> List[Dict]:
-    """All launchable apps. `deny` is a list of lowercase substrings matched against id, name and argv[0]."""
-    deny = [d.lower() for d in (deny if deny is not None else
-                                [x for x in os.environ.get("AW_APP_DENY", "").split(",") if x.strip()])]
+def list_apps_from(entries: Iterable[Tuple[str, str]], deny: Optional[List[str]] = None) -> List[Dict]:
+    """Apps from (id, file contents) pairs in order of precedence: the first entry of an id wins, even when it hides
+    the application. `deny` is a list of substrings matched against id, name and argv[0]."""
+    deny = [d.strip().lower() for d in (deny if deny is not None else
+                                        os.environ.get("AW_APP_DENY", "").split(",")) if d.strip()]
     seen, out = set(), []
-    for d in (dirs or _dirs()):
+    for app_id, text in entries:
+        if app_id in seen:
+            continue
+        seen.add(app_id)
+        e = parse_desktop_text(app_id, text)
+        if not e:
+            continue
+        hay = " ".join([e["id"], e["name"], e["argv"][0]]).lower()
+        if any(x in hay for x in deny):
+            continue
+        out.append(e)
+    return out
+
+
+def _read_entries(dirs: List[str]) -> Iterator[Tuple[str, str]]:
+    for d in dirs:
         try:
             names = sorted(os.listdir(d))
         except OSError:
             continue
         for n in names:
-            if not n.endswith(".desktop") or n in seen:
+            if not n.endswith(".desktop"):
                 continue
-            seen.add(n)
-            e = parse_desktop(os.path.join(d, n))
-            if not e:
-                continue
-            hay = " ".join([e["id"], e["name"], e["argv"][0]]).lower()
-            if any(x.strip().lower() in hay for x in deny):
-                continue
-            out.append(e)
-    return out
+            try:
+                with open(os.path.join(d, n), encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            except OSError:
+                text = ""
+            yield n[:-len(".desktop")], text
+
+
+def list_apps(deny: Optional[List[str]] = None, dirs: Optional[List[str]] = None) -> List[Dict]:
+    """All launchable apps of the host."""
+    return list_apps_from(_read_entries(dirs or _dirs()), deny)
 
 
 def find_app(query: str, apps: Optional[List[Dict]] = None) -> Optional[Dict]:
@@ -132,15 +146,9 @@ def find_app(query: str, apps: Optional[List[Dict]] = None) -> Optional[Dict]:
 
 
 def launch_argv(app: Dict) -> List[str]:
-    """argv to start `app`, with the flags a Chromium-family browser needs to run Wayland-native in a fresh
-    private profile (no first-run dialogs)."""
+    """argv to start `app`. Chromium-family browsers get the flags that make them Wayland-native and skip the
+    first-run dialogs; they still use the user's own profile."""
     argv = list(app["argv"])
-    if app.get("id") in ("google-chrome", "com.google.Chrome") and not argv[0].startswith("/usr/"):
-        # a per-user wrapper script shadows the desktop entry: do not run user scripts in a workspace
-        for cand in ("/usr/bin/google-chrome-stable", "/usr/bin/google-chrome"):
-            if os.path.exists(cand):
-                argv = [cand]
-                break
     if os.path.basename(argv[0]) in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
         argv += [f for f in CHROMIUM_FLAGS if f not in argv]
     return argv

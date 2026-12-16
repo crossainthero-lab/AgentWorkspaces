@@ -3,28 +3,18 @@
   <schema id="org.gnome.shell.extensions.agent-workspaces"
           path="/org/gnome/shell/extensions/agent-workspaces/">
 
+    <!-- Obsolete since 0.3.0 (Ctrl+Alt+arrows are used, through GNOME's own bindings). The keys stay: an older version of
+         the extension that is still loaded in the running shell reads them, and a missing key would crash it. -->
     <key name="enter-shortcut" type="as">
-      <default>["&lt;Control&gt;&lt;Shift&gt;&lt;Alt&gt;Up"]</default>
-      <summary>Go up to AgentWorkspaces</summary>
-      <description>Accelerators that move from a personal workspace up to the AgentWorkspaces desktop, which is stacked above your personal ones.</description>
+      <default>[]</default>
+      <summary>Obsolete: not used</summary>
+      <description>Read only by versions before 0.3.0.</description>
     </key>
 
     <key name="return-shortcut" type="as">
-      <default>["&lt;Control&gt;&lt;Shift&gt;&lt;Alt&gt;Down"]</default>
-      <summary>Come back down to your personal workspace</summary>
-      <description>Accelerators that move from the AgentWorkspaces desktop back down to the personal workspace you came from.</description>
-    </key>
-
-    <key name="create-on-demand" type="b">
-      <default>true</default>
-      <summary>Create the AgentWorkspaces workspace on demand</summary>
-      <description>When entering and no AgentWorkspaces viewer window exists, create a dedicated GNOME workspace and ask the AgentWorkspaces service to open the viewer there. When off, entering only works while a viewer window already exists.</description>
-    </key>
-
-    <key name="environment-mode" type="b">
-      <default>true</default>
-      <summary>Open the viewer as a full-screen environment</summary>
-      <description>On: the viewer opens full screen without window chrome; its controls appear when the mouse moves. Off: it opens as an ordinary maximized window with a title bar and the workspace list.</description>
+      <default>[]</default>
+      <summary>Obsolete: not used</summary>
+      <description>Read only by versions before 0.3.0.</description>
     </key>
 
     <key name="daemon-command" type="s">
@@ -33,17 +23,16 @@
       <description>Used when the systemd user unit cannot start the AgentWorkspaces service. Empty: look for agent-workspaces in the usual install locations and in PATH.</description>
     </key>
 
-    <!-- State kept by the extension. Not shown in preferences. -->
     <key name="backup" type="s">
       <default>""</default>
-      <summary>Bindings removed from GNOME while the extension is enabled (JSON)</summary>
-      <description>Written before the extension removes an accelerator from org.gnome.desktop.wm.keybindings, cleared after it is restored. A non-empty value at start-up means the shell ended while the bindings were removed, and they are restored first.</description>
+      <summary>Bindings an earlier version removed from GNOME (JSON)</summary>
+      <description>Versions before 0.3.0 removed accelerators from org.gnome.desktop.wm.keybindings while enabled and recorded them here. A non-empty value is put back when the extension is enabled, then cleared.</description>
     </key>
 
     <key name="conflicts" type="as">
       <default>[]</default>
-      <summary>Other bindings that use the same accelerators</summary>
-      <description>Filled by the extension; read by the preferences page.</description>
+      <summary>Obsolete: not used</summary>
+      <description>Read only by versions before 0.3.0.</description>
     </key>
 
     <key name="test-hooks" type="b">

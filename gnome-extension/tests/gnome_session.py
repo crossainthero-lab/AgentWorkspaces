@@ -1,6 +1,7 @@
 """A private, headless GNOME Shell session for AgentWorkspaces tests, screenshots and recordings.
 
-Everything lives under one private base directory in /run/user/UID:
+Everything lives under one private base directory in /run/user/UID (or in $AW_TEST_DIR, which must be short enough for
+unix socket paths):
   * env built from scratch (no host display, bus or runtime dir), private HOME / XDG_* dirs
   * GSETTINGS_BACKEND=keyfile: the user's dconf is never written (optionally their *extension settings* are read
     once, read-only, with `dconf dump`, and loaded into the PRIVATE keyfile)
@@ -18,8 +19,11 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 
 import gi
@@ -32,6 +36,9 @@ UUID = "agent-workspaces@agentworkspaces.dev"
 PROBE = "probe@agentworkspaces.test"
 REAL_EXT_DIR = os.path.expanduser("~/.local/share/gnome-shell/extensions")
 DISPLAY_NAME = "aw-gs"
+# Tiling Shell recurses on being enabled again, and what it leaves behind makes later workspace changes take tens of
+# seconds (with or without this extension): a busy shell is waited for.
+SLOW_MS = 150000
 
 # The GNOME defaults of the machine this was developed on (read with gsettings, applied only to the private keyfile)
 WM_KEYS = """[org/gnome/desktop/wm/keybindings]
@@ -82,6 +89,29 @@ def guard_command(argv, env):
             raise SystemExit(f"ABORT: {k} in the environment of {argv[0]} is not the isolated shell's")
 
 
+# The longest socket the tests create below $AW_TEST_DIR: an app relay's control socket in a daemon's workspace.
+LONGEST_SOCKET = "/k999/rt/agent-workspaces/w000000/rt/relays/4194304.sock"
+
+
+def private_base():
+    """A new private directory for one session. An AW_TEST_DIR too long for unix sockets is not used."""
+    parent = os.environ.get("AW_TEST_DIR")
+    if parent and len(os.fsencode(os.path.abspath(parent) + LONGEST_SOCKET)) > 107:
+        print(f"note: AW_TEST_DIR ignored, unix socket paths are limited to 107 bytes: it may be at most "
+              f"{107 - len(LONGEST_SOCKET)} long, {os.path.abspath(parent)} is longer", flush=True)
+        parent = None
+    if not parent:
+        return tempfile.mkdtemp(prefix="awx-", dir=f"/run/user/{os.getuid()}")
+    for i in range(1, 1000):       # short names: unix socket paths are limited to 107 bytes
+        path = os.path.join(os.path.abspath(parent), f"k{i}")
+        try:
+            os.mkdir(path, 0o700)
+            return path
+        except FileExistsError:
+            pass
+    raise RuntimeError(f"no free session directory in {parent}")
+
+
 def _b(s):
     return s.encode() if isinstance(s, str) else s
 
@@ -118,7 +148,7 @@ class Session:
         self.keep = keep
         self.procs = []
         self.apps = []
-        self.base = tempfile.mkdtemp(prefix="awx-", dir=f"/run/user/{os.getuid()}")
+        self.base = private_base()
         os.chmod(self.base, 0o700)
         d = lambda n: os.path.join(self.base, n)  # noqa: E731
         self.home, self.cfg, self.cache, self.data, self.rt, self.bus = (d(n) for n in ("home", "cfg", "cache", "data", "rt", "bus"))
@@ -148,9 +178,8 @@ class Session:
         os.makedirs(ext_dir, exist_ok=True)
         enabled = []
         if self.own_extension:
-            dst = f"{ext_dir}/{UUID}"
-            shutil.copytree(EXT_SRC, dst, ignore=shutil.ignore_patterns("tests", "*.compiled", "__pycache__", "media"))
-            subprocess.check_call(["glib-compile-schemas", f"{dst}/schemas"])
+            # exactly what install.sh installs (a module it leaves out would fail here as it would at your login)
+            subprocess.check_call(["sh", f"{EXT_SRC}/install.sh", "--dest", ext_dir], stdout=subprocess.DEVNULL)
         shutil.copytree(f"{HERE}/{PROBE}", f"{ext_dir}/{PROBE}")
         for uuid in self.copy_extensions:
             src = f"{REAL_EXT_DIR}/{uuid}"
@@ -289,7 +318,7 @@ class Session:
 
     # ---- driving the shell -----------------------------------------------------------------------------
     def eval(self, code):
-        r = self._probe.call_sync("Eval", GLib.Variant("(s)", (code,)), Gio.DBusCallFlags.NONE, 30000, None)
+        r = self._probe.call_sync("Eval", GLib.Variant("(s)", (code,)), Gio.DBusCallFlags.NONE, SLOW_MS, None)
         out = json.loads(r.unpack()[0])
         if isinstance(out, dict) and "error" in out:
             raise RuntimeError(f"shell eval failed: {out['error']}\n{out.get('stack', '')}")
@@ -305,7 +334,7 @@ class Session:
     def app_env(self, **extra):
         """Environment for a GUI program that is meant to appear in THIS shell (built from scratch, fails closed)."""
         d = self.wayland_display()
-        assert d and self.rt.startswith("/run/user/") and "awx-" in self.rt, "isolated shell display missing"
+        assert d and self.rt == f"{self.base}/rt" and self.base != f"/run/user/{os.getuid()}", "isolated shell display missing"
         e = dict(self.env, WAYLAND_DISPLAY=d, GDK_BACKEND="wayland", GSETTINGS_BACKEND="memory")
         e.update(extra)
         assert_private_bus(e.get("DBUS_SESSION_BUS_ADDRESS"), self.base)
@@ -319,13 +348,51 @@ class Session:
         self.apps.append(p)
         return p
 
-    def shell_errors(self, needle=("agent-workspaces", "AgentWorkspaces", "desktop-cube")):
-        out = []
+    def shell_errors(self, reenabled=False):
+        """Every JS error and critical about a workspace in the shell log, whoever's, each with the lines that follow it.
+        With `reenabled` (an extension was disabled or the screen locked since the start), Tiling Shell's "too much
+        recursion" is left out: it throws that from its own constructor whenever GNOME enables it again, with or without
+        this extension."""
         lines = open(self.log, errors="replace").read().splitlines()
-        for i, l in enumerate(lines):
-            if "JS ERROR" in l or "Extension agent-workspaces" in l and "rror" in l:
-                out.append(l)
-        return out
+        out = [" | ".join(x.strip() for x in lines[i:i + 6])[:900] for i, l in enumerate(lines)
+               if "JS ERROR" in l or "Gjs-CRITICAL" in l or "meta_workspace" in l or
+               "Extension agent-workspaces" in l and "rror" in l]
+        return [e for e in out if not (reenabled and "too much recursion" in e and "tilingshell" in e)]
+
+    # ---- an agent's app, and the extension's D-Bus interface ---------------------------------------------
+    def relay(self, ws_id):
+        """The AgentWorkspaces relay of agent workspace `ws_id` (started once); returns its Wayland socket's name."""
+        name = f"wl-{ws_id}"
+        if os.path.exists(f"{self.rt}/{name}"):
+            return name
+        ctl = f"{self.base}/r-{ws_id}"
+        os.makedirs(ctl, mode=0o700, exist_ok=True)
+        env = {k: v for k, v in self.env.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY")}
+        p = subprocess.Popen([sys.executable, "-m", "aw.wlproxy", "serve", "--listen", f"{self.rt}/{name}",
+                              "--upstream", f"{self.rt}/{self.wayland_display()}", "--ctl-dir", ctl,
+                              "--log", f"{self.base}/relay-{ws_id}.log", "--workspace", ws_id, "--upstream-exe", "gnome-shell"],
+                             cwd=os.path.dirname(EXT_SRC), env=env, stdin=subprocess.DEVNULL, start_new_session=True,
+                             stdout=open(f"{self.base}/relay-{ws_id}.out", "ab"), stderr=subprocess.STDOUT)
+        self.apps.append(p)
+        assert self.wait(lambda: os.path.exists(f"{self.rt}/{name}"), 8), f"the relay of {ws_id} did not start"
+        return name
+
+    def agent_app(self, ws_id, title, app_id, logname=None):
+        """A stand-in app connected through that relay, as an app the daemon launches in a native workspace."""
+        p = subprocess.Popen([sys.executable, os.path.join(HERE, "standin_app.py"), title, app_id],
+                             env=self.app_env(WAYLAND_DISPLAY=self.relay(ws_id)), stdin=subprocess.DEVNULL,
+                             stdout=open(f"{self.base}/{logname or app_id + '.log'}", "ab"), stderr=subprocess.STDOUT,
+                             start_new_session=True)
+        self.apps.append(p)
+        return p
+
+    def api(self, method, sig=None, args=()):
+        """dev.agentworkspaces.ShellExtension1 on the private bus; the JSON result, if the method has one."""
+        r = self._conn.call_sync("dev.agentworkspaces.ShellExtension", "/dev/agentworkspaces/ShellExtension",
+                                 "dev.agentworkspaces.ShellExtension1", method,
+                                 GLib.Variant(sig, args) if sig else None, None, Gio.DBusCallFlags.NONE, 8000, None)
+        v = r.unpack() if r else ()
+        return json.loads(v[0]) if v else None
 
     # ---- synthetic input INSIDE the private shell (virtual devices of its own compositor) ---------------
     def _input(self, js):
@@ -355,19 +422,13 @@ class Session:
 
     def click(self, x, y, button=1):
         self.move(x, y)
-        time.sleep(0.05)
-        self._input(f"__aw.ptr.notify_button(t(), {button}, Clutter.ButtonState.PRESSED); return 1")
-        time.sleep(0.06)
-        self._input(f"__aw.ptr.notify_button(t(), {button}, Clutter.ButtonState.RELEASED); return 1")
+        self._probe.call_sync("Click", GLib.Variant("(iiu)", (int(x), int(y), button)), Gio.DBusCallFlags.NONE, 10000, None)
         time.sleep(0.15)
 
-    def chord(self, *names, hold=0.08):
+    def chord(self, *names):
         """Real key events through Mutter's input pipeline: modifiers pressed in order, the last name is the key,
         everything released in reverse. e.g. chord('Control_L', 'Alt_L', 'Down')."""
-        codes = ", ".join(f"Clutter.KEY_{n}" for n in names)
-        self._input(f"const c = [{codes}]; for (const k of c) __aw.kbd.notify_keyval(t(), k, Clutter.KeyState.PRESSED); return 1")
-        time.sleep(hold)
-        self._input(f"const c = [{codes}]; for (const k of c.reverse()) __aw.kbd.notify_keyval(t(), k, Clutter.KeyState.RELEASED); return 1")
+        self._probe.call_sync("Press", GLib.Variant("(as)", (list(names),)), Gio.DBusCallFlags.NONE, 10000, None)
 
     def type_text(self, text, gap=0.04):
         """ASCII text as key events (keyval == code point; no shifting: use lower case)."""
@@ -382,18 +443,24 @@ class Session:
 
     # ---- state ------------------------------------------------------------------------------------------
     def state(self):
+        """Mutter's numbers under `active` / `n` / each window's `ws` (the agent workspace is the last native one), and what the
+        Shell and the other extensions see under `shell_active` / `shell_n` / `shell_ws` (your desktops only; -1 = the agent
+        workspace). Without the extension (or before the agent workspace exists) the two are the same."""
         return self.eval("""
           const wm = global.workspace_manager;
+          const m = Main.extensionManager.lookup('agent-workspaces@agentworkspaces.dev')?.stateObj?.model;
+          const nat = ws => (!ws ? -1 : m ? m._native.index.call(ws) : ws.index());
           const wins = global.get_window_actors().map(a => a.meta_window)
             .filter(w => w.get_window_type() === Meta.WindowType.NORMAL)
             .map(w => ({title: w.get_title(), app_id: w.get_gtk_application_id?.() ?? w.get_wm_class(),
-                        ws: w.get_workspace()?.index() ?? -1, maximized: w.is_maximized?.() ?? null}));
+                        ws: nat(w.get_workspace()), shell_ws: w.get_workspace()?.index() ?? -1, maximized: w.is_maximized?.() ?? null}));
           const g = new Gio.Settings({schema_id: 'org.gnome.desktop.wm.keybindings'});
           const keys = {};
           for (const k of ['switch-to-workspace-up', 'switch-to-workspace-down', 'move-to-workspace-up', 'move-to-workspace-down', 'switch-to-workspace-left', 'switch-to-workspace-right'])
             keys[k] = g.get_strv(k);
           const wg = global.window_group;
-          return {active: wm.get_active_workspace_index(), n: wm.n_workspaces, layout_rows: wm.layout_rows,
+          return {active: nat(wm.get_active_workspace()), n: m ? m._native.count() : wm.n_workspaces, shell_active: wm.get_active_workspace_index(),
+                  shell_n: wm.n_workspaces, layout_rows: wm.layout_rows,
                   windows: wins, keys, overview: Main.overview.visible,
                   window_group: {ty: wg.translation_y, tx: wg.translation_x, ry: wg.rotation_angle_y, opacity: wg.opacity},
                   ui_children: Main.uiGroup.get_n_children()};
@@ -416,9 +483,68 @@ class Session:
 
     def ext_call(self, method, uuid):
         return self._conn.call_sync("org.gnome.Shell", "/org/gnome/Shell", "org.gnome.Shell.Extensions", method,
-                                    GLib.Variant("(s)", (uuid,)), None, Gio.DBusCallFlags.NONE, 10000, None)
+                                    GLib.Variant("(s)", (uuid,)), None, Gio.DBusCallFlags.NONE, SLOW_MS, None)
+
+    def tiling_layouts(self):
+        """(entries in Tiling Shell's selected-layouts, desktops the Shell counts): it records one per desktop."""
+        return tuple(self.eval("""const x = Main.extensionManager.lookup('tilingshell@ferrarodomenico.com');
+          const src = Gio.SettingsSchemaSource.new_from_directory(x.dir.get_child('schemas').get_path(),
+                                                                  Gio.SettingsSchemaSource.get_default(), false);
+          const st = new Gio.Settings({settings_schema: src.lookup('org.gnome.shell.extensions.tilingshell', false)});
+          return [st.get_value('selected-layouts').deepUnpack().length, global.workspace_manager.n_workspaces];"""))
 
     def ext_state(self, uuid):
         r = self._conn.call_sync("org.gnome.Shell", "/org/gnome/Shell", "org.gnome.Shell.Extensions", "ListExtensions",
                                  None, None, Gio.DBusCallFlags.NONE, 10000, None).unpack()[0]
         return r.get(uuid, {}).get("state")
+
+
+class FakeService(threading.Thread):
+    """STAND-IN for the AgentWorkspaces daemon on the session's private runtime dir: `workspace.list` and
+    `workspace.ensure_default`, recording the calls. set_row() also pushes the row to the extension, as the daemon does."""
+
+    def __init__(self, session):
+        super().__init__(daemon=True)
+        self.s = session
+        base = f"{session.rt}/agent-workspaces"
+        os.makedirs(base, mode=0o700, exist_ok=True)
+        self.path = f"{base}/api.sock"
+        self.srv = socket.socket(socket.AF_UNIX)
+        self.srv.bind(self.path)
+        self.srv.listen(8)
+        self.calls = []
+        self.workspaces = []
+        self.mute = False          # True: calls are dropped without an answer
+        self.start()
+
+    @staticmethod
+    def entry(ws_id, state="running", backend="native"):
+        return {"id": ws_id, "name": ws_id, "state": state, "backend": backend}
+
+    def run(self):
+        while True:
+            try:
+                c, _ = self.srv.accept()
+            except OSError:
+                return
+            with c, c.makefile("rwb") as f:
+                line = f.readline()
+                if not line or self.mute:
+                    continue
+                req = json.loads(line)
+                self.calls.append(req["method"])
+                if req["method"] == "workspace.list":
+                    res = {"workspaces": self.workspaces}
+                elif req["method"] == "workspace.ensure_default":
+                    # with one that is not native and one that is not running: neither belongs in the agent row
+                    self.workspaces = [self.entry("dflt"), self.entry("headless", backend="labwc"),
+                                       self.entry("stopped", state="stopped")]
+                    res = dict(self.workspaces[0], created=True)
+                else:
+                    res = {}
+                f.write((json.dumps({"v": 2, "id": req.get("id"), "ok": True, "result": res}) + "\n").encode())
+                f.flush()
+
+    def set_row(self, *ids):
+        self.workspaces = [self.entry(i) for i in ids]
+        return self.s.api("SetRow", "(s)", (json.dumps([{"id": i, "name": i} for i in ids]),))

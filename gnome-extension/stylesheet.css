@@ -1,2 +1,12 @@
-/* The agent desktop in the Activities overview (overviewStrip.js) uses GNOME's own workspace-thumbnail classes, so it needs no
-   styles of its own: the theme draws it like the real thumbnails. */
+/* The agent layer reuses GNOME's own classes (workspace-switcher, ws-switcher-indicator, workspace-thumbnail,
+   workspace-thumbnail-indicator), so it is drawn by the theme like the real ones. Only what is different is here. */
+
+/* Switcher popup: the agent desktops are diamonds in a pill of their own above the row of dots. GNOME's pill keeps a large
+   bottom margin to clear the dock; this one sits directly on the row. */
+.agent-workspace-switcher {
+    margin-bottom: 0;
+}
+
+.agent-ws-switcher-indicator {
+    border-radius: 2px;
+}

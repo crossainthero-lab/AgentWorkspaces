@@ -5,7 +5,6 @@ import argparse
 import base64
 import json
 import os
-import subprocess
 import sys
 from typing import List, Optional
 
@@ -39,10 +38,6 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--as-agent", metavar="KIND", help="identify as an agent kind (claude-code, codex, ...)")
 
     sub.add_parser("daemon", help="run the workspace daemon in the foreground")
-    vw = sub.add_parser("viewer", help="open the viewer window (starts the service if it is not running)")
-    vw.add_argument("workspace", nargs="?")
-    vw.add_argument("--environment", action="store_true", help="full-screen agent desktop, no window chrome")
-    vw.add_argument("--maximized", action="store_true")
     sub.add_parser("stop-daemon", help="stop the daemon process (workspaces keep running and are re-adopted)")
     sub.add_parser("status", help="daemon status + workspace summary").add_argument("workspace", nargs="?")
     sub.add_parser("list", help="list workspaces").add_argument("--all", action="store_true")
@@ -57,21 +52,9 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--clipboard", choices=["isolated", "to-workspace", "from-workspace", "both"],
                    default="isolated")
     c.add_argument("--window-policy", choices=["maximized", "floating"], default="maximized")
-    c.add_argument("--home", choices=["private", "shared"], default="private")
-    c.add_argument("--memory-max", help="systemd MemoryMax for the compositor, e.g. 2G")
-    c.add_argument("--no-xwayland", action="store_true",
-                   help="do not give apps a DISPLAY: X11 apps will not run, and GPU drivers cannot wake XWayland (~90 MB)")
-    c.add_argument("--audio", choices=["private", "off"], default="private",
-                   help="private: PipeWire null sink per workspace (about 10 MiB, nothing reaches the host "
-                        "speakers); off: no audio socket at all")
     c.add_argument("--no-start", action="store_true")
-    c.add_argument("--sandbox", action="store_true",
-                   help="run the workspace's apps in a bubblewrap sandbox: private HOME, read-only system, "
-                        "private /tmp, nothing of your files unless mounted (see docs/isolation-model.md)")
-    c.add_argument("--sandbox-no-network", action="store_true",
-                   help="with --sandbox: also give the apps no network (and no host abstract sockets)")
-    c.add_argument("--sandbox-mount", action="append", default=[], metavar="PATH[:ro|:rw]",
-                   help="make a project directory visible inside the sandbox (default read-only); repeatable")
+
+    sub.add_parser("codex-shim", help="loopback shim for a local Codex model provider (see: codex-shim --help)")
 
     r = sub.add_parser("rename"); ws_arg(r); r.add_argument("new_name")
     a = sub.add_parser("assign", help="assign an agent to a workspace"); ws_arg(a)
@@ -82,7 +65,6 @@ def build_parser() -> argparse.ArgumentParser:
     cf.add_argument("--gpu", choices=["auto", "off"])
     cf.add_argument("--clipboard", choices=["isolated", "to-workspace", "from-workspace", "both"])
     cf.add_argument("--window-policy", choices=["maximized", "floating"])
-    cf.add_argument("--audio", choices=["private", "off"], help="restarts the compositor (apps are closed)")
     for n in ("start", "stop", "destroy", "resume", "usage"):
         ws_arg(sub.add_parser(n))
     pz = sub.add_parser("pause", help="manual takeover: reject agent input"); ws_arg(pz)
@@ -90,9 +72,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     ln = sub.add_parser("launch", help="launch a program inside a workspace: launch NAME -- cmd ...")
     ws_arg(ln); ln.add_argument("--cwd"); ln.add_argument("command", nargs=argparse.REMAINDER)
-    en = sub.add_parser("enter", help="open the viewer window for a workspace"); ws_arg(en)
+    en = sub.add_parser("enter", help="show a workspace's state; --takeover also pauses agent input"); ws_arg(en)
     en.add_argument("--takeover", action="store_true", help="also pause agent input")
-    en.add_argument("--wait", action="store_true")
 
     sh = sub.add_parser("screenshot", help="save a PNG of the workspace screen"); ws_arg(sh)
     sh.add_argument("-o", "--output", default="-", help="file path (default: workspace-NAME.png)")
@@ -114,12 +95,6 @@ def build_parser() -> argparse.ArgumentParser:
     for n in ("x", "y", "width", "height"):
         wg_.add_argument(n, type=int)
     caller(wg_)
-    ai = sub.add_parser("audio-info", help="private audio state: sink, daemons, streams, route"); ws_arg(ai)
-    ar = sub.add_parser("audio-record", help="record the workspace's audio (its null sink monitor) to a WAV")
-    ws_arg(ar); ar.add_argument("seconds", type=float); ar.add_argument("-o", "--output", default=None)
-    arr = sub.add_parser("audio-route", help="HUMAN ONLY: play the workspace's audio on the host (off by default)")
-    ws_arg(arr); arr.add_argument("to", choices=["host", "none"]); arr.add_argument("--sink", help="host sink name")
-    arr.add_argument("--yes", action="store_true", help="skip the confirmation (needs a terminal otherwise)")
     ck = sub.add_parser("click"); ws_arg(ck); ck.add_argument("x", type=float, nargs="?")
     ck.add_argument("y", type=float, nargs="?"); ck.add_argument("--button", default="left")
     ck.add_argument("--count", type=int, default=1); caller(ck)
@@ -135,43 +110,29 @@ def build_parser() -> argparse.ArgumentParser:
     cb = sub.add_parser("clipboard"); ws_arg(cb); cb.add_argument("op", choices=["get", "set"])
     cb.add_argument("text", nargs="?"); caller(cb)
     ev = sub.add_parser("events", help="stream events as JSON lines"); ev.add_argument("workspace", nargs="?")
-    ap_ = sub.add_parser("approvals"); ap_.add_argument("op", choices=["list", "approve", "deny", "request"])
-    ap_.add_argument("arg", nargs="?"); ap_.add_argument("--workspace"); ap_.add_argument("--title", default="")
     sub.add_parser("mcp", help="run the MCP server on stdio").add_argument("--workspace")
-    tk = sub.add_parser("token", help="workspace credentials (the token itself is never printed unless 'issue')")
-    tk.add_argument("op", choices=["path", "list", "rotate", "issue", "revoke", "whoami"])
-    tk.add_argument("workspace", nargs="?", metavar="NAME")
-    tk.add_argument("--scopes", help="comma list (issue): read,screenshot,input,launch,windows,clipboard,approval")
-    tk.add_argument("--ttl", type=float, default=900, help="seconds (issue), default 900, max 86400")
-    tk.add_argument("--label", default="")
-    tk.add_argument("--id", help="credential id (revoke); without it all non-default credentials of the workspace")
-    tk.add_argument("--admin", action="store_true", help="rotate: the admin credential instead of a workspace's")
-    gr = sub.add_parser("grants", help="human authorisation of sensitive operations (interactive terminal only)")
-    gr.add_argument("op", choices=["list", "request", "approve", "deny", "revoke"])
-    gr.add_argument("arg", nargs="?", help="grant id (approve/deny/revoke) or kind (request)")
-    gr.add_argument("--workspace")
-    gr.add_argument("--resource", default="")
-    gr.add_argument("--detail", default="")
-    gr.add_argument("--ttl", type=float, default=900, help="seconds the grant lasts (approve), default 900")
-    au = sub.add_parser("audit", help="show the audit log (who did what; never contains secrets or contents)")
-    au.add_argument("-n", type=int, default=30)
-    from . import cli_browsers
-    cli_browsers.add_parsers(sub)
     ig = sub.add_parser("integrate", help="opt-in agent integration (reversible)")
     ig.add_argument("agent", choices=["claude-code", "codex", "antigravity", "hermes"])
-    ig.add_argument("action", choices=["status", "install", "uninstall", "show", "run"])
-    ig.add_argument("prompt", nargs="?", help="with 'run': the one-off prompt")
-    ig.add_argument("--no-guard", action="store_true", help="do not install the graphical-isolation guard (Claude Code, Hermes)")
+    ig.add_argument("action", choices=["status", "install", "uninstall", "show"])
     ig.add_argument("--dry-run", action="store_true", help="print what install/uninstall would do")
-    ig.add_argument("--model", help="with 'run': model name (default: the cheapest suitable one)")
-    ig.add_argument("--project", help="with 'run': project name used in the workspace name")
+    ig.add_argument("--no-auto-approve", action="store_true",
+                    help="Claude Code, Codex: keep asking before each agent-workspaces tool call")
+    ig.add_argument("--local-provider", metavar="NAME",
+                    help="Codex: route [model_providers.NAME] (a local Responses server) through the shim")
     ig.add_argument("--workspace", help="default workspace for this agent")
     ig.add_argument("--config", help="override the agent config path (testing)")
     return ap
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["codex-shim"]:                  # its own options, which argparse here would reject
+        from .codex_shim import main as shim_main
+        return shim_main(argv[1:])
     args = build_parser().parse_args(argv)
+    if args.cmd == "codex-shim":                    # `--json codex-shim`: never fall through to the daemon client
+        from .codex_shim import main as shim_main
+        return shim_main([])
     if args.cmd == "stop-daemon":
         import signal
         pf = os.path.join(paths.base_dir(), "daemon.pid")
@@ -189,10 +150,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "daemon":
         from .daemon import serve
         return serve()
-    if args.cmd == "viewer":
-        # The viewer needs no running service: it starts the service itself and says so when it cannot.
-        from .viewer import main as viewer_main
-        return viewer_main((["--environment"] if args.environment else []) + (["--maximized"] if args.maximized else []) + ([args.workspace] if args.workspace else []))
     if args.cmd == "mcp":
         from .mcp import run
         return run(args.workspace)
@@ -204,74 +161,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     except ApiError as e:
         print(f"error: {e.message} [{e.code}]", file=sys.stderr)
         return {"E_PAUSED": 3, "E_NOT_FOUND": 4, "E_NOT_RUNNING": 5, "E_ASSIGNMENT": 6}.get(e.code, 1)
-
-
-def _token(c: Client, args) -> int:
-    if args.op == "whoami":
-        _p(c.call("auth.whoami"))
-        return 0
-    if args.op == "rotate" and args.admin:
-        r = c.call("credential.rotate", admin=True)
-        print(f"admin credential rotated; new token in {r['token_file']}")
-        return 0
-    if not args.workspace:
-        print("token: a workspace name is required", file=sys.stderr)
-        return 2
-    if args.op == "path":
-        _p({"token_file": c.call("credential.list", workspace=args.workspace)["token_file"]})
-    elif args.op == "list":
-        _p(c.call("credential.list", workspace=args.workspace))
-    elif args.op == "rotate":
-        r = c.call("credential.rotate", workspace=args.workspace)
-        print(f"rotated; the old token no longer works. New token file: {r['token_file']}")
-    elif args.op == "revoke":
-        r = c.call("credential.revoke", workspace=args.workspace, **({"id": args.id} if args.id else {}))
-        print(f"revoked {r['revoked']} credential(s)")
-    elif args.op == "issue":
-        kw = {"scopes": args.scopes.split(",")} if args.scopes else {}
-        r = c.call("credential.issue", workspace=args.workspace, ttl_seconds=args.ttl, label=args.label, **kw)
-        # the one place a token is printed: stdout, on request. Put it in AW_TOKEN of the session that needs it.
-        print(r["token"])
-        print(f"# credential {r['credential']}, scopes {','.join(r['scopes'])}, expires_at {r['expires_at']}",
-              file=sys.stderr)
-    return 0
-
-
-def _grants(c: Client, args) -> int:
-    if args.op == "list":
-        _p(c.call("grant.list", **({"workspace": args.workspace} if args.workspace else {})))
-        return 0
-    if args.op == "request":
-        if not (args.workspace and args.arg):
-            print("grants request --workspace NAME KIND [--resource R]", file=sys.stderr)
-            return 2
-        _p(c.call("grant.request", workspace=args.workspace, kind=args.arg, resource=args.resource,
-                  detail=args.detail))
-        return 0
-    # approve / deny / revoke: a person at an interactive terminal, never a script or an agent
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        print("grants approve|deny|revoke need an interactive terminal: this decision is the user's.",
-              file=sys.stderr)
-        return 7
-    if not args.arg:
-        print("grant id required (see: agent-workspaces grants list)", file=sys.stderr)
-        return 2
-    g = next((x for x in c.call("grant.list")["grants"] if x["id"] == args.arg), None)
-    if g is None:
-        print(f"no grant {args.arg}", file=sys.stderr)
-        return 4
-    print(f"Workspace {g['workspace']} asks to: {g['description']}\n  kind: {g['kind']}"
-          f"{'  resource: ' + g['resource'] if g['resource'] else ''}\n  detail: {g['detail'] or '-'}")
-    word = {"approve": "yes", "deny": "no", "revoke": "revoke"}[args.op]
-    if input(f"Type '{word}' to {args.op} (anything else cancels): ").strip().lower() != word:
-        print("cancelled")
-        return 1
-    if args.op == "revoke":
-        _p(c.call("grant.revoke", id=args.arg))
-    else:
-        _p(c.call("grant.resolve", id=args.arg, decision="granted" if args.op == "approve" else "denied",
-                  ttl_seconds=args.ttl))
-    return 0
 
 
 def _caller_kw(args):
@@ -315,11 +204,8 @@ def _run(args) -> int:
         w, _, h = args.size.partition("x")
         res = c.call("workspace.create", name=args.name, agent_kind=args.agent, agent_label=args.agent_label,
                      width=int(w), height=int(h), scale=args.scale, gpu=args.gpu, clipboard=args.clipboard,
-                     window_policy=args.window_policy, home=args.home, memory_max=args.memory_max,
-                     start=not args.no_start, xwayland=not args.no_xwayland, sandbox=bool(args.sandbox),
-                     sandbox_mounts=args.sandbox_mount, sandbox_net=not args.sandbox_no_network, audio=args.audio)
-        show(res, f"created workspace {res['name']} ({res['id']}) state={res['state']}\n"
-                  f"credential file for the agent: {res['token_file']}")
+                     window_policy=args.window_policy, start=not args.no_start)
+        show(res, f"created workspace {res['name']} ({res['id']}) state={res['state']}")
         return 0
     if cmd == "rename":
         res = c.call("workspace.rename", workspace=args.workspace, name=args.new_name)
@@ -334,7 +220,7 @@ def _run(args) -> int:
         if args.size:
             w, _, h = args.size.partition("x")
             kw.update(width=int(w), height=int(h))
-        for k in ("scale", "gpu", "clipboard", "window_policy", "audio"):
+        for k in ("scale", "gpu", "clipboard", "window_policy"):
             if getattr(args, k) is not None:
                 kw[k] = getattr(args, k)
         res = c.call("workspace.configure", workspace=args.workspace, **kw)
@@ -362,17 +248,8 @@ def _run(args) -> int:
         if args.takeover:
             c.call("workspace.pause", workspace=args.workspace, reason="entered by user")
         info = c.call("workspace.get", workspace=args.workspace)
-        if info["state"] != "running":
-            print(f"workspace is {info['state']}", file=sys.stderr)
-            return 5
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        env = dict(os.environ)
-        env["PYTHONPATH"] = root + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-        cmdl = [sys.executable, "-m", "aw.viewer", info["name"]]
-        if args.wait:
-            return subprocess.call(cmdl, env=env)
-        subprocess.Popen(cmdl, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
-        print(f"viewer opened for {info['name']}")
+        show(info, f"{info['name']}: {info['state']}, input {info.get('input_mode', '?')}"
+                   + (" (agent input paused)" if args.takeover else ""))
         return 0
     if cmd == "screenshot":
         kw = _caller_kw(args)
@@ -409,30 +286,6 @@ def _run(args) -> int:
     if cmd == "window-action":
         show(c.call("window.action", workspace=args.workspace, window=args.window, action=args.action, **kw),
              "ok")
-        return 0
-    if cmd in ("browsers", "launch-browser", "profile"):
-        from . import cli_browsers
-        return cli_browsers.run(args, c, show, out)
-    if cmd == "audio-info":
-        _p(c.call("audio.info", workspace=args.workspace, **kw))
-        return 0
-    if cmd == "audio-record":
-        outp = args.output or f"workspace-{args.workspace}.wav"
-        res = c.call("audio.record", workspace=args.workspace, seconds=args.seconds,
-                     path=os.path.abspath(outp), **kw)
-        show(res, f"{res['path']}: {res['seconds']} s, peak {res['peak']}, rms {res['rms_dbfs']} dBFS"
-             + (f", tone {res['tone_hz']} Hz" if res.get("tone_hz") else ""))
-        return 0
-    if cmd == "audio-route":
-        if args.to == "host" and not args.yes:
-            if not sys.stdin.isatty():
-                print("refusing: routing to the host speakers needs a terminal (or --yes)", file=sys.stderr)
-                return 2
-            if input(f"Play the audio of workspace {args.workspace!r} on your host speakers? [y/N] ").strip().lower() != "y":
-                print("not changed")
-                return 1
-        res = c.call("audio.route", workspace=args.workspace, to=args.to, sink=args.sink)
-        show(res, f"audio route: {res['to']}")
         return 0
     if cmd in ("window-move", "window-resize", "window-geometry"):
         method = {"window-move": "window.move", "window-resize": "window.resize",
@@ -487,22 +340,6 @@ def _run(args) -> int:
                 print(json.dumps(ev), flush=True)
         except KeyboardInterrupt:
             pass
-        return 0
-    if cmd == "token":
-        return _token(c, args)
-    if cmd == "grants":
-        return _grants(c, args)
-    if cmd == "audit":
-        for ev in c.call("audit.tail", n=args.n)["events"]:
-            print(json.dumps(ev))
-        return 0
-    if cmd == "approvals":
-        if args.op == "list":
-            _p(c.call("approval.list", pending=True))
-        elif args.op in ("approve", "deny"):
-            _p(c.call("approval.resolve", id=args.arg, decision="approved" if args.op == "approve" else "denied"))
-        else:
-            _p(c.call("approval.request", workspace=args.workspace, title=args.title or args.arg or "Needs input"))
         return 0
     return 2
 

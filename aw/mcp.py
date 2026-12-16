@@ -1,77 +1,68 @@
-"""MCP server (stdio, JSON-RPC 2.0) for graphical computer use inside the agent's OWN AgentWorkspace.
+"""MCP server (stdio, JSON-RPC 2.0) for the agent's OWN AgentWorkspaces.
 
 Configuration (environment of the MCP server process, set by `agent-workspaces integrate`):
   AW_AGENT_KIND    claude-code | codex | antigravity | hermes | other   (who is calling)
-  AW_WORKSPACE     optional: always use this workspace
-  AW_PROJECT       optional project name for the automatic workspace name (default: basename of the cwd)
-  AW_AUTO_CREATE   "0" disables create-on-first-use (then an assigned workspace must already exist)
+  AW_WORKSPACE     optional: pin one workspace; the `workspace` argument then defaults to it
+  AW_SESSION       optional session id (default: the harness's `_meta.sessionId` / `threadId`, else one per process)
+  AW_PROJECT       optional project name (default: <directory name>#<hash of its path>)
   AW_APP_DENY      comma list of substrings: apps whose id/name/command matches are not offered
   AW_VISION_URL / AW_VISION_MODEL / AW_VISION_KEY_ENV   backend for describe_screen (see aw/vision.py)
-Every tool targets an AgentWorkspace, never the personal desktop: the server has no code path to the
-host display (it only talks to the daemon through aw.client, which also carries any credentials).
+Every tool names its workspace: there is no shared "current workspace", so parallel agents cannot get in each
+other's way. The server talks to the daemon through aw.client; file tools touch the real filesystem directly.
 """
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import re
+import secrets
 import shlex
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
-from . import __version__, apps as appsmod, mcp_ext, paths, vision
+from . import __version__, apps as appsmod, mcp_ext, vision
 from .client import ApiError, Client
+from .mcp_ext import _t
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+MIN_TIMEOUT = 180.0          # a call to the daemon: creating or starting a workspace can take a minute
+EOF_GRACE = 10.0             # after stdin closes, how long running calls may still answer
+IDENTITY_KINDS = ("claude-code", "codex", "antigravity", "hermes", "other")
+SESSION_RE = re.compile(r"[A-Za-z0-9_.:-]{8,128}")   # a session id the daemon accepts as is
+MAX_PROJECT = 120
 
+# Keep this short (Claude Code cuts server instructions off at about 2 KB). Also the text of the skill file.
 INSTRUCTIONS = (
-    "AgentWorkspaces gives you your OWN graphical computer: a separate headless desktop assigned to you. It "
-    "is never the user's personal desktop, mouse, keyboard focus or windows. Whenever the user asks for "
-    "anything that needs a graphical app or a screen (open a browser or a website, open/edit/save in a text "
-    "editor, use the file manager, take or inspect a screenshot of an app, click or type in a window, switch "
-    "between apps), do it with these tools. The user does not have to create a workspace, give a command or "
-    "mention AgentWorkspaces: your workspace is created or re-attached automatically on your first graphical "
-    "tool call. Typical loop: launch_app (e.g. app='browser', 'text editor', 'file manager') -> screenshot -> "
-    "act with mouse_click / keyboard_type / keyboard_key / scroll / mouse_drag -> screenshot to verify. "
-    "Coordinates are pixels of that screen, origin top-left; take a screenshot before clicking. Never use "
-    "xdotool, ydotool, wtype, grim, gnome-screenshot, xdg-open or any other computer-use tool or GUI launch "
-    "against the host session, and never change DISPLAY / WAYLAND_DISPLAY. If a call fails with E_PAUSED the "
-    "human has taken over the workspace: stop sending input, wait, then poll workspace_status until "
-    "input_mode is 'agent'. When the user asks you to OPEN or LOOK AT something (a website, a file in an editor, a "
-    "folder in the file manager, an app), really do it in the graphical environment with these tools and answer from "
-    "what you saw there, even if a terminal command (curl, cat, ls, echo) could produce the same facts: the user "
-    "expects the application to be used. Never guess what is on the screen: look at the screenshot first. Some clients do not "
-    "show the image inline but store it as a file (a note like 'Resource offloaded to file://...' or the 'also "
-    "saved as' path in the result): then open that image file (read_file / view_file) before you answer. If "
-    "your model cannot see images, use describe_screen instead of screenshot."
+    "AgentWorkspaces gives you separate GNOME desktop workspaces on the user's REAL computer. You run as the user, "
+    "with the user's real files, apps, browser profiles, terminal, network and GPU. Only what you launch goes to your "
+    "workspace: apps you start appear in it instead of the user's desktop. Call ensure_workspace once and pass the "
+    "returned name as 'workspace' on every call. Delete only workspaces you created (workspace_control action='delete'). "
+    "GUI loop: launch_app (e.g. 'browser', 'text editor') -> screenshot -> mouse_click / keyboard_type / keyboard_key / "
+    "scroll -> screenshot to verify; coordinates are screenshot pixels. No approval is needed for these tools. Do not "
+    "drive the user's own desktop with xdotool or similar: use these tools. Asked to OPEN or LOOK AT something, really "
+    "use the application and answer from what you saw; never guess what is on screen. If you cannot see images, use "
+    "describe_screen. If you get E_PAUSED, the human took over: stop sending input and poll workspace_status until "
+    "input_mode is 'agent'."
 )
-
-WS = {"type": "string", "description": "Workspace name or id. Leave out: your own workspace is used."}
-
-
-def _t(name, desc, props=None, required=None, ws=True):
-    p = ({"workspace": WS} if ws else {})
-    p.update(props or {})
-    return {"name": name, "description": desc,
-            "inputSchema": {"type": "object", "properties": p, "required": required or [],
-                            "additionalProperties": False}}
-
 
 NUM = {"type": "number"}
 BTN = {"type": "string", "enum": ["left", "right", "middle"]}
 TOOLS = [
-    _t("list_workspaces", "List the AgentWorkspaces you may use (name, state, resolution, input mode, windows) "
-       "and the name your own workspace gets.", ws=False),
-    _t("ensure_workspace", "Create your own graphical workspace (a separate headless desktop) or re-attach to it "
-       "and make sure it is running. Called automatically by every other graphical tool, so you normally never "
-       "need it; use it to choose a size.", {"width": {"type": "integer"}, "height": {"type": "integer"},
-                                              "name": {"type": "string"}}, ws=False),
+    _t("list_workspaces", "List your AgentWorkspaces and free ones you may take over (name, state, resolution, "
+       "input mode, windows).", ws=False),
+    _t("ensure_workspace", "Get a workspace of your own and make sure it is running; do this first, then pass the "
+       "returned name as 'workspace'. Without 'name' you get one nobody else is using (another call gives another "
+       "one). With 'name' you re-attach to or create that one.",
+       {"name": {"type": "string"}, "width": {"type": "integer"}, "height": {"type": "integer"}}, ws=False),
     _t("workspace_status", "State, input mode (agent/manual), windows, apps, CPU/memory use of your workspace."),
-    _t("workspace_control", "Start, stop or restart your own workspace ('stop' and 'restart' close every app in "
-       "it). Destroying a workspace is not possible for an agent: ask the user.",
-       {"action": {"type": "string", "enum": ["start", "stop", "restart"]}}, ["action"]),
+    _t("workspace_control", "Start, stop, restart, rename (new_name) or delete your workspace. 'stop' and 'restart' "
+       "close every app in it; 'delete' removes the workspace.",
+       {"action": {"type": "string", "enum": ["start", "stop", "restart", "rename", "delete"]},
+        "new_name": {"type": "string"}}, ["action"]),
     _t("configure_display", "Change the workspace screen size or scale (applies live, apps keep running).",
        {"width": {"type": "integer"}, "height": {"type": "integer"}, "scale": NUM}),
     _t("display_info", "Output size, scale and the last pointer position of the workspace."),
@@ -118,171 +109,133 @@ TOOLS = [
        {"text": {"type": "string"}}, ["text"]),
     _t("wait", "Wait for the UI to settle.", {"seconds": {"type": "number", "minimum": 0, "maximum": 30}},
        ["seconds"], ws=False),
-    _t("request_permission", "Ask the human for a sensitive permission for this workspace: 'host_clipboard' (share "
-       "their real clipboard) or 'browser_profile' (use a copy of a signed-in browser profile; resource = profile "
-       "name). Only the human can grant it; returns the current status. Never assume it was granted.",
-       {"kind": {"type": "string", "enum": ["host_clipboard", "browser_profile"]}, "resource": {"type": "string"},
-        "detail": {"type": "string", "description": "Why you need it."}}, ["kind"]),
-    _t("request_human_input", "Ask the human (shown in their notch/panel) to approve or provide something for "
-       "this workspace. Returns an id; poll with workspace_status.", {
-           "title": {"type": "string"}, "detail": {"type": "string"}}, ["title"]),
 ]
 TOOLS = TOOLS + mcp_ext.TOOLS
 TOOL_NAMES = {t["name"] for t in TOOLS}
-NO_WORKSPACE_TOOLS = {"list_workspaces", "ensure_workspace", "wait"}
-
-
-def auto_name(kind: str, project: str) -> str:
-    """Stable workspace name for an agent kind in a project: valid per the daemon's NAME_RE, <= 40 chars."""
-    proj = re.sub(r"[^A-Za-z0-9_.\-]+", "-", project or "").strip("-._") or "project"
-    name = f"{kind}-{proj}"
-    if len(name) > 40:
-        name = name[:33].rstrip("-._") + "-" + hashlib.sha1(project.encode()).hexdigest()[:6]
-    return name
-
 
 def default_project() -> str:
+    """Who is working: AW_PROJECT, else the directory name plus a hash of its path, so that two directories with the
+    same name are two projects."""
     p = os.environ.get("AW_PROJECT")
     if p:
-        return p
-    cwd = os.getcwd()
-    return "home" if os.path.realpath(cwd) == os.path.realpath(os.path.expanduser("~")) else os.path.basename(cwd)
+        return p[:MAX_PROJECT]
+    real = os.path.realpath(os.getcwd())
+    name = os.fsencode(os.path.basename(real)).decode("utf-8", "replace")
+    return f"{name[:MAX_PROJECT - 9]}#{hashlib.sha1(os.fsencode(real)).hexdigest()[:8]}"
+
+
+def session_id(raw: str) -> str:
+    """`raw` as the daemon accepts it. A changed id keeps a hash of the original, so that two stay two."""
+    if SESSION_RE.fullmatch(raw):
+        return raw
+    clean = re.sub(r"[^A-Za-z0-9_.:-]", "-", raw)[:100]
+    return f"{clean}-{hashlib.sha1(raw.encode('utf-8', 'surrogatepass')).hexdigest()[:12]}"
+
+
+class WorkspaceClient:
+    """The daemon connection of ONE tool call, with two recoveries, each tried once: a stopped workspace is started,
+    and the pinned workspace is acquired. Only the refused request is repeated, never a whole tool."""
+
+    def __init__(self, client, tool: str, pinned: Optional[str]):
+        self.client, self.tool, self.pinned = client, tool, pinned
+        self.acquired = self.started = False
+        self.stopped: List[str] = []          # workspaces the daemon stopped to make room
+
+    def call(self, method: str, **p) -> Any:
+        while True:
+            try:
+                r = self.client.call(method, **p)
+                if method in ("workspace.start", "workspace.acquire"):
+                    self.stopped += r.get("stopped") or []
+                return r
+            except ApiError as e:
+                ws = p.get("workspace")
+                if not ws:
+                    raise
+                if not self.acquired and self._claim(e, ws):
+                    self.acquired = True
+                    self.call("workspace.acquire", name=ws)
+                elif not self.started and e.code == "E_NOT_RUNNING" and self.tool != "workspace_control":
+                    self.started = True
+                    try:
+                        self.call("workspace.start", workspace=ws)
+                    except ApiError as failed:
+                        # the daemon refused the start: the first error says more
+                        raise e if failed.code == "E_FORBIDDEN" else failed
+                else:
+                    raise
+
+    def _claim(self, e: ApiError, ws: str) -> bool:
+        if not self.pinned or ws.lower() != self.pinned.lower():
+            return False
+        if e.code == "E_NOT_OWNER":
+            return True
+        # not created yet: created on first use (but not just to stop or delete it)
+        return e.code == "E_NOT_FOUND" and e.message.startswith("no workspace") and self.tool != "workspace_control"
 
 
 class Server:
     def __init__(self, default_workspace: Optional[str] = None):
-        self.kind = os.environ.get("AW_AGENT_KIND") or None
-        self.default_ws = default_workspace or os.environ.get("AW_WORKSPACE") or None
-        # All agent calls use a WORKSPACE credential (found by the client: AW_TOKEN / AW_TOKEN_FILE or the token
-        # file of the workspace being addressed). It cannot create, destroy or take over anything.
-        self.client = Client(role="agent", workspace=self.default_ws)
-        self._prov: Optional[Client] = None
+        kind = os.environ.get("AW_AGENT_KIND")
+        self.kind = kind if kind in IDENTITY_KINDS else "other"
+        self.pinned = default_workspace or os.environ.get("AW_WORKSPACE") or None
         self.project = default_project()
-        self.auto = os.environ.get("AW_AUTO_CREATE", "1") != "0" and self.kind is not None
-        self.shots_dir: Optional[str] = None
-        self._ws_cache: Optional[str] = None
-        self._shot_n = 0
+        self.fixed_project = bool(os.environ.get("AW_PROJECT"))
+        self._moved: Dict[str, str] = {}     # session -> its default instead of a pinned workspace that others hold
+        self.session = os.environ.get("AW_SESSION")
+        self.own_session = secrets.token_hex(16)     # when neither the environment nor the harness names one
+        self.client_class = Client
+        self._connecting = threading.Lock()
+        self._shots = itertools.count()
 
-    @property
-    def my_name(self) -> str:
-        return auto_name(self.kind or "other", self.project)
+    def identity(self, meta: Any = None) -> Dict[str, str]:
+        meta = meta if isinstance(meta, dict) else {}
+        raw = next((x for x in (self.session, meta.get("sessionId"), meta.get("threadId"))
+                    if isinstance(x, str) and x), self.own_session)
+        return {"kind": self.kind, "session": session_id(raw), "project": self.project}
 
-    # ---- workspace discovery / creation
-    def _provisioner(self) -> Client:
-        """The credential used ONLY to create / start / resize this agent's own workspace (the human delegated
-        that by installing the integration). Never used for input, screenshots or any other workspace.
-        AW_PROVISION=0 disables it: then the workspace must already exist (e.g. created by the human)."""
-        if os.environ.get("AW_PROVISION", "1") == "0":
-            raise ApiError("E_NEEDS_HUMAN", f"provisioning is disabled (AW_PROVISION=0): ask the user to run "
-                           f"'agent-workspaces create --name {self.my_name} --agent {self.kind or 'other'}'")
-        if self._prov is None:
-            self._prov = Client(role="admin")
-        return self._prov
+    def _default(self, identity: Dict[str, str]) -> Optional[str]:
+        return self._moved.get(identity["session"], self.pinned)
 
-    def _prov_call(self, method: str, **p) -> Any:
-        try:
-            return self._provisioner().call(method, **p)
-        except ApiError as e:
-            if e.code in ("E_NO_CREDENTIALS", "E_INSECURE_CREDENTIAL_FILE", "E_UNAUTHENTICATED", "E_FORBIDDEN"):
-                raise ApiError("E_NEEDS_HUMAN", f"this needs the human: ask the user to run "
-                               f"'agent-workspaces create --name {self.my_name} --agent {self.kind or 'other'}' "
-                               f"({e.code}: {e.message})")
-            raise
+    def _identity_for(self, identity: Dict[str, str], ws: Any) -> Dict[str, str]:
+        """The pinned workspace belongs to no directory: whatever project a later session works in takes it over."""
+        if self.fixed_project or not self.pinned or not isinstance(ws, str) or ws.lower() != self.pinned.lower():
+            return identity
+        return dict(identity, project=f"pinned:{self.pinned.lower()}"[:MAX_PROJECT])
 
-    def ensure(self, name: Optional[str] = None, **create_kw) -> Dict[str, Any]:
-        """Attach to the workspace called `name` (default: this agent's automatic one), creating or starting it
-        when needed."""
-        name = name or self.my_name
-        # 1. attach with the agent's own workspace credential (no privileges needed when it already runs)
-        try:
-            w = self.client.call("workspace.get", workspace=name)
-            if w["agent"]["kind"] not in (self.kind or "other", "none"):
-                raise ApiError("E_ASSIGNMENT", f"a workspace called {name!r} exists but is assigned to a "
-                               "different agent; pass 'workspace' explicitly")
-            if w["state"] == "running":
-                self._ws_cache = w["name"]
-                return dict(w, created=False)
-            self._prov_call("workspace.start", workspace=name)
-            self._ws_cache = w["name"]
-            return dict(self.client.call("workspace.get", workspace=name), created=False)
-        except ApiError as e:
-            if e.code not in ("E_NO_CREDENTIALS", "E_FORBIDDEN", "E_NOT_FOUND", "E_UNAUTHENTICATED", "E_AMBIGUOUS"):
-                raise
-        # 2. provision: create it (or start it) with the delegated credential
-        for _ in range(2):
-            found = [w for w in self._prov_call("workspace.list")["workspaces"] if w["name"].lower() == name.lower()]
-            if found:
-                w = found[0]
-                if w["agent"]["kind"] not in (self.kind or "other", "none"):
-                    raise ApiError("E_ASSIGNMENT", f"a workspace called {name!r} exists but is assigned to a "
-                                   "different agent; pass 'workspace' explicitly")
-                if w["state"] != "running":
-                    w = self._prov_call("workspace.start", workspace=w["name"])
-                self._ws_cache = w["name"]
-                return dict(w, created=False)
-            try:
-                w = self._prov_call("workspace.create", name=name, agent_kind=self.kind or "other", **create_kw)
-                self._ws_cache = w["name"]
-                return dict(w, created=True)
-            except ApiError as e:
-                if e.code != "E_EXISTS":
-                    raise          # raced another process of this agent: look again
-        raise ApiError("E_INTERNAL", "could not attach to or create the workspace")
-
-    def _user_workspace(self) -> Optional[str]:
-        """A workspace the HUMAN created and assigned to this agent kind (its name does not look like an automatic
-        '<kind>-<project>' one). If there is exactly one, the user meant it: use it instead of creating another."""
-        if not self.kind:
-            return None
-        try:
-            lst = self.client.call("workspace.list", **self._ck())["workspaces"]
-        except ApiError:
-            return None
-        if any(w["name"].lower() == self.my_name.lower() for w in lst):
-            return None                      # this project already has its own automatic workspace
-        mine = [w for w in lst if w["agent"]["kind"] == self.kind and not w["name"].lower().startswith(self.kind.lower() + "-")]
-        return mine[0]["name"] if len(mine) == 1 else None
-
-    def _resolve(self, args: Dict[str, Any]) -> str:
-        ref = args.get("workspace") or self.default_ws
-        if ref:
-            return ref
-        if self.auto:
-            if self._ws_cache:
-                return self._ws_cache
-            manual = self._user_workspace()
-            if manual:
-                self._ws_cache = manual
-                return manual
-            return self.ensure()["name"]
-        res = self.client.call("workspace.list", **self._ck())
-        mine = [w for w in res["workspaces"] if self.kind and w["agent"]["kind"] == self.kind]
-        pool = mine or ([w for w in res["workspaces"] if w["agent"]["kind"] == "none"]
-                        if len(res["workspaces"]) == 1 else [])
-        if len(pool) == 1:
-            return pool[0]["name"]
-        names = [w["name"] for w in res["workspaces"]]
-        raise ApiError("E_AMBIGUOUS", "no single workspace is assigned to you; pass 'workspace'. "
-                       f"Available: {names or 'none (ask the user to create one)'}")
-
-    def _ck(self) -> Dict[str, Any]:
-        return {"agent_kind": self.kind} if self.kind else {}
+    def tools(self) -> List[Dict[str, Any]]:
+        """TOOLS; with a pinned workspace the `workspace` argument is optional."""
+        if not self.pinned:
+            return TOOLS
+        ws = {"type": "string", "description": f"Optional: default is the pinned workspace '{self.pinned}'."}
+        out = []
+        for t in TOOLS:
+            schema = t["inputSchema"]
+            if "workspace" in schema["properties"]:
+                t = dict(t, inputSchema=dict(schema, properties={**schema["properties"], "workspace": ws},
+                                             required=[k for k in schema["required"] if k != "workspace"]))
+            if t["name"] == "ensure_workspace":
+                t = dict(t, description=f"{t['description']} This server is pinned to '{self.pinned}': without 'name' "
+                         "you get that one (shared by every agent using this server process), or one of your own when "
+                         "another process or session holds it. For a separate desktop pass a new name.")
+            out.append(t)
+        return out
 
     # ---- helpers
     @staticmethod
     def _text(s: str) -> List[Dict[str, Any]]:
         return [{"type": "text", "text": s}]
 
-    def _shot(self, ws: str, a: Dict[str, Any], want_file: bool = True) -> Dict[str, Any]:
-        kw: Dict[str, Any] = dict(self._ck())
+    def _shot(self, c, ws: str, a: Dict[str, Any], want_file: bool = True) -> Dict[str, Any]:
+        kw: Dict[str, Any] = {}
         if a.get("region"):
             kw["region"] = a["region"]
         if a.get("max_width"):
             kw["max_width"] = int(a["max_width"])
         if want_file and os.environ.get("AW_SAVE_SHOTS", "1") != "0":
-            self._shot_n = (self._shot_n + 1) % 40
-            kw["path"] = f"shot-{self._shot_n:02d}.png"      # a workspace credential may only write in <ws>/shots
-        return self.client.call("screen.screenshot", workspace=ws, cursor=bool(a.get("cursor")), inline=True, **kw)
+            # relative: only <ws>/shots may be written. The pid keeps two MCP processes apart.
+            kw["path"] = f"shot-{os.getpid()}-{next(self._shots) % 40:02d}.png"
+        return c.call("screen.screenshot", workspace=ws, cursor=bool(a.get("cursor")), inline=True, **kw)
 
     def _shot_parts(self, r: Dict[str, Any], prefix: str = "") -> List[Dict[str, Any]]:
         txt = f"{prefix}workspace '{r['workspace']}' screen {r['width']}x{r['height']} px (captured in {r['capture_ms']} ms)"
@@ -290,83 +243,145 @@ class Server:
             txt += f"; also saved as {r['path']}"
         return [{"type": "image", "data": r["base64"], "mimeType": "image/png"}, {"type": "text", "text": txt}]
 
-    def _wait_first_window(self, ws: str, before: int, timeout: float = 6.0) -> None:
+    # ---- applications
+    def _list_apps(self, c, ws: str) -> List[Dict[str, Any]]:
+        lst = appsmod.list_apps()
+        if not lst:
+            return self._text("no launchable applications found")
+        roles = []
+        for role in ("browser", "text editor", "file manager", "calculator", "image viewer"):
+            f = appsmod.find_app(role, lst)
+            if f:
+                roles.append(f"{role}: {f['id']} ({f['name']})")
+        rest = [f"{x['id']}: {x['name']}" for x in lst if "Game" not in x["categories"]
+                and not any(cat.startswith("X-") for cat in x["categories"])]
+        return self._text("Defaults (launch_app app=<role or id>):\n" + "\n".join(roles) +
+                          f"\n\nAll ({len(rest)}):\n" + "\n".join(rest[:80]))
+
+    @staticmethod
+    def _window_count(c, ws: str) -> Optional[int]:
+        try:
+            return len(c.call("window.list", workspace=ws)["windows"])
+        except ApiError:
+            return None
+
+    def _after_launch(self, c, ws: str, a: Dict[str, Any], head: str, before: int) -> List[Dict[str, Any]]:
+        if a.get("screenshot") is False:
+            time.sleep(1.5)
+            return self._text(head)
+        self._wait_first_window(c, ws, before)
+        return self._shot_parts(self._shot(c, ws, {}), prefix=head + "; ")
+
+    def _wait_first_window(self, c, ws: str, before: int, timeout: float = 6.0) -> None:
         end = time.monotonic() + timeout
         while time.monotonic() < end:
-            try:
-                if len(self.client.call("window.list", workspace=ws, **self._ck())["windows"]) > before:
-                    break
-            except ApiError:
+            count = self._window_count(c, ws)
+            if count is None or count > before:
                 break
             time.sleep(0.3)
         time.sleep(0.8)
 
-    def _call_ws_tool(self, name: str, a: Dict[str, Any]) -> List[Dict[str, Any]]:
-        c = self.client
-        ws = self._resolve(a)
-        ck = self._ck()
+    def _launch(self, c, ws: str, a: Dict[str, Any]) -> List[Dict[str, Any]]:
+        if not a.get("app") and not a.get("command"):
+            raise ApiError("E_BAD_ARGS", "give 'app' or 'command'")
+        extra = [str(x) for x in (a.get("args") or [])]
+        if a.get("app"):
+            found = appsmod.find_app(a["app"], appsmod.list_apps())
+            if not found:
+                raise ApiError("E_NOT_FOUND", f"no installed application matches {a['app']!r}; call list_apps")
+            argv = appsmod.launch_argv(found)
+            label = found["name"]
+        else:
+            cmd = a["command"]
+            argv = shlex.split(cmd) if isinstance(cmd, str) else [str(x) for x in cmd]
+            label = argv[0] if argv else ""
+        argv += extra
+        if not argv:
+            raise ApiError("E_BAD_ARGS", "empty command")
+        before = self._window_count(c, ws) or 0
+        r = c.call("workspace.launch", workspace=ws, argv=argv, cwd=a.get("cwd"))
+        head = f"launched {label} (app {r['app']}, pid {r['pid']}) in workspace {ws}"
+        return self._after_launch(c, ws, a, head, before)
+
+    # ---- tools
+    def _list_workspaces(self, c) -> List[Dict[str, Any]]:
+        lines = []
+        for w in c.call("workspace.list")["workspaces"]:
+            d = w["display"]
+            mark = "free: ensure_workspace with this name takes it over" if w.get("attachable") else "yours"
+            lines.append(f"- {w['name']}: {w['state']}, {d['width']}x{d['height']}, input={w['input_mode']}, "
+                         f"windows={w['activity']['window_count']} ({mark})")
+        return self._text("\n".join(lines) or "No workspaces yet: call ensure_workspace to get your own.")
+
+    def _ensure_workspace(self, c, a: Dict[str, Any], identity: Dict[str, str]) -> List[Dict[str, Any]]:
+        size = {k: a[k] for k in ("width", "height") if a.get(k)}
+        pin = None if a.get("name") else self._default(identity)
+        kw = dict(size)
+        if a.get("name") or pin:
+            kw["name"] = a.get("name") or pin
+        if pin:
+            kw["exclusive"] = True           # a default, not a request: only while no other process is using it
+        note = None
+        try:
+            w = c.call("workspace.acquire", **kw)
+        except ApiError as e:
+            if not pin or e.code not in ("E_NOT_OWNER", "E_IN_USE"):
+                raise
+            own = self.client_class(identity=identity, timeout=MIN_TIMEOUT)
+            try:
+                w = own.call("workspace.acquire", **size)
+            finally:
+                own.close()
+            self._moved[identity["session"]] = w["name"]
+            note = (f"The pinned workspace was not given to you ({e.message.split('. Call ensure_workspace')[0]}), so "
+                    f"this is one of your own; calls without 'workspace' now go to '{w['name']}'.")
+        d = w["display"]
+        lines = [f"workspace '{w['name']}' {'created' if w.get('created') else 'attached'} "
+                 f"({w['state']}, {d['width']}x{d['height']}). Pass workspace='{w['name']}' on every call."]
+        if note:
+            lines.append(note)
+        if w.get("existing_work"):
+            lines.append("It existed before this session (left by an earlier one, or handed over by the user) and still "
+                         "holds those files and apps: do not delete it unless you are asked to.")
+        if w.get("also_yours"):
+            lines.append(f"Other workspaces of this session: {', '.join(w['also_yours'])}. Your other agents or "
+                         "subagents may be working in them right now: use or delete only ones you created yourself.")
+        if w.get("stopped"):
+            lines.append(f"Stopped (not deleted) to stay within the workspace limit: {', '.join(w['stopped'])}")
+        return self._text("\n".join(lines))
+
+    def _ws_tool(self, c: WorkspaceClient, name: str, ws: str, a: Dict[str, Any]) -> List[Dict[str, Any]]:
         if name == "workspace_status":
             return self._text(json.dumps(c.call("workspace.get", workspace=ws), indent=2))
         if name == "workspace_control":
-            act = a["action"]
-            own = self.default_ws or self._ws_cache or self.my_name
-            if ws != own and ws.lower() != own.lower():
-                raise ApiError("E_FORBIDDEN", "you may only control your own workspace")
-            if act in ("stop", "restart"):
-                self._prov_call("workspace.stop", workspace=ws)
-            if act in ("start", "restart"):
-                self._prov_call("workspace.start", workspace=ws)
-            return self._text(f"workspace {ws}: {act} done")
+            return self._control(c, ws, a)
         if name == "configure_display":
             kw = {k: a[k] for k in ("width", "height", "scale") if k in a}
             if not kw:
                 raise ApiError("E_BAD_ARGS", "give width, height and/or scale")
-            own = self.default_ws or self._ws_cache or self.my_name
-            if ws != own and ws.lower() != own.lower():
-                raise ApiError("E_FORBIDDEN", "you may only configure your own workspace")
-            w = self._prov_call("workspace.configure", workspace=ws, **kw)
-            return self._text(f"display is now {w['display']['width']}x{w['display']['height']} scale {w['display']['scale']}")
+            d = c.call("workspace.configure", workspace=ws, **kw)["display"]
+            return self._text(f"display is now {d['width']}x{d['height']} scale {d['scale']}")
         if name == "screenshot":
-            return self._shot_parts(self._shot(ws, a))
+            return self._shot_parts(self._shot(c, ws, a))
         if name == "describe_screen":
-            r = self._shot(ws, {"max_width": a.get("max_width")}, want_file=False)
+            r = self._shot(c, ws, {"max_width": a.get("max_width")}, want_file=False)
             try:
                 return self._text(vision.describe(r["base64"], r["width"], r["height"], a.get("question")))
             except vision.VisionUnavailable as e:
                 raise ApiError("E_NO_VISION", str(e))
         if name == "display_info":
-            return self._text(json.dumps(c.call("screen.info", workspace=ws, **ck), indent=2))
+            return self._text(json.dumps(c.call("screen.info", workspace=ws), indent=2))
         if name == "list_apps":
-            lst = appsmod.list_apps()
-            if not lst:
-                return self._text("no launchable applications found")
-            roles = []
-            for role in ("browser", "text editor", "file manager", "calculator", "image viewer"):
-                f = appsmod.find_app(role, lst)
-                if f:
-                    roles.append(f"{role}: {f['id']} ({f['name']})")
-            rest = [f"{x['id']}: {x['name']}" for x in lst if "Game" not in x["categories"]
-                    and not any(c.startswith("X-") for c in x["categories"])]
-            return self._text("Defaults (launch_app app=<role or id>):\n" + "\n".join(roles) +
-                              f"\n\nAll ({len(rest)}):\n" + "\n".join(rest[:80]))
-        if name == "list_windows":
-            return self._text(json.dumps(c.call("window.list", workspace=ws, **ck)["windows"], indent=2))
-        if name == "window_action":
-            c.call("window.action", workspace=ws, window=int(a["window"]), action=a["action"], **ck)
-            return self._text("ok")
-        if name in mcp_ext.NAMES:                 # windows (move/resize/geometry), browsers, audio: aw/mcp_ext.py
-            if name == "launch_browser" and not a.get("browser"):
-                # "open my browser": pick the first browser that can actually be launched (the daemon's own default
-                # may be one that is only known from leftover profile data)
-                bl = c.call("browser.list", workspace=ws)["browsers"]
-                ok = [b for b in bl if b.get("launchable")]
-                if not ok:
-                    raise ApiError("E_NO_BROWSER", "no installed browser can be launched here: " + "; ".join(
-                        f"{b['id']}: {b.get('reason')}" for b in bl))
-                a = dict(a, browser=ok[0]["id"])
-            return mcp_ext.call(c, name, a, ws)
+            return self._list_apps(c, ws)
         if name == "launch_app":
-            return self._launch(ws, a)
+            return self._launch(c, ws, a)
+        if name == "list_windows":
+            return self._text(json.dumps(c.call("window.list", workspace=ws)["windows"], indent=2))
+        if name == "window_action":
+            c.call("window.action", workspace=ws, window=int(a["window"]), action=a["action"])
+            return self._text("ok")
+        if name in mcp_ext.NAMES:                 # terminal, jobs, window geometry: aw/mcp_ext.py
+            return mcp_ext.call(c, name, a, ws)
         if name == "double_click":
             a = dict(a, count=2)
             name = "mouse_click"
@@ -374,125 +389,83 @@ class Server:
                   "scroll": "input.scroll", "keyboard_type": "input.type", "keyboard_key": "input.key"}.get(name)
         if method:
             p = {k: v for k, v in a.items() if k != "workspace"}
-            r = c.call(method, workspace=ws, **p, **ck)
-            ptr = r.get("pointer", {})
+            ptr = c.call(method, workspace=ws, **p).get("pointer", {})
             return self._text(f"ok (pointer at {ptr.get('x')},{ptr.get('y')})")
         if name == "get_clipboard":
-            return self._text(c.call("clipboard.get", workspace=ws, **ck)["text"] or "")
+            return self._text(c.call("clipboard.get", workspace=ws)["text"] or "")
         if name == "set_clipboard":
-            c.call("clipboard.set", workspace=ws, text=a["text"], **ck)
+            c.call("clipboard.set", workspace=ws, text=a["text"])
             return self._text("ok")
-        if name == "request_permission":
-            r = c.call("grant.request", workspace=ws, kind=a["kind"], resource=a.get("resource", ""),
-                       detail=a.get("detail", ""))
-            return self._text(f"permission request {r.get('id')} for {a['kind']}: status {r.get('status')}. "
-                              "Only the user can grant it; do not proceed as if it were granted.")
-        if name == "request_human_input":
-            r = c.call("approval.request", workspace=ws, title=a["title"], detail=a.get("detail", ""), **ck)
-            return self._text(f"request {r['id']} sent to the user (status: {r['status']})")
         raise ApiError("E_UNKNOWN_TOOL", f"unknown tool {name}")
 
-    def _launch(self, ws: str, a: Dict[str, Any]) -> List[Dict[str, Any]]:
-        if a.get("app"):
-            found = appsmod.find_app(a["app"])
-            if not found:
-                raise ApiError("E_NOT_FOUND", f"no installed application matches {a['app']!r}; call list_apps")
-            argv = appsmod.launch_argv(found)
-            label = found["name"]
-        elif a.get("command"):
-            cmd = a["command"]
-            argv = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
-            label = argv[0] if argv else ""
-        else:
-            raise ApiError("E_BAD_ARGS", "give 'app' or 'command'")
-        if a.get("app") and "WebBrowser" in found["categories"]:
-            routed = self._launch_browser(ws, found, [str(x) for x in (a.get("args") or [])], a)
-            if routed is not None:
-                return routed
-        argv += [str(x) for x in (a.get("args") or [])]
-        if not argv:
-            raise ApiError("E_BAD_ARGS", "empty command")
-        try:
-            before = len(self.client.call("window.list", workspace=ws, **self._ck())["windows"])
-        except ApiError:
-            before = 0
-        r = self.client.call("workspace.launch", workspace=ws, argv=argv, cwd=a.get("cwd"), **self._ck())
-        head = f"launched {label} (app {r['app']}, pid {r['pid']}) in workspace {ws}"
-        if a.get("screenshot") is False:
-            return self._text(head)
-        self._wait_first_window(ws, before)
-        return self._shot_parts(self._shot(ws, {}), prefix=head + "; ")
+    def _control(self, c: WorkspaceClient, ws: str, a: Dict[str, Any]) -> List[Dict[str, Any]]:
+        act = a["action"]
+        if act == "rename":
+            if not a.get("new_name"):
+                raise ApiError("E_BAD_ARGS", "rename needs 'new_name'")
+            new = c.call("workspace.rename", workspace=ws, name=a["new_name"])["name"]
+            if self.pinned and ws.lower() == self.pinned.lower():
+                self.pinned = new
+            self._moved = {s: new if n.lower() == ws.lower() else n for s, n in self._moved.items()}
+            return self._text(f"workspace {ws} is now called {new}")
+        if act == "delete":
+            c.call("workspace.destroy", workspace=ws)
+            self._moved = {s: n for s, n in self._moved.items() if n.lower() != ws.lower()}
+            return self._text(f"workspace {ws} deleted")
+        if act in ("stop", "restart"):
+            c.call("workspace.stop", workspace=ws)
+        if act in ("start", "restart"):
+            c.call("workspace.start", workspace=ws)
+        return self._text(f"workspace {ws}: {act} done")
 
-    def _launch_browser(self, ws: str, app: Dict[str, Any], args: List[str], a: Dict[str, Any]):
-        """Browsers go through browser.launch: a THROWAWAY profile (deleted with the workspace), no automation
-        flags. Returns None when the daemon cannot launch this browser (snap, unknown id): the caller then starts
-        it as an ordinary app."""
-        url = next((x for x in args if re.match(r"^(https?://|about:|file:///)", x)), None)
-        rest = [x for x in args if x != url]
-        try:
-            before = len(self.client.call("window.list", workspace=ws, **self._ck())["windows"])
-        except ApiError:
-            before = 0
-        try:
-            r = self.client.call("browser.launch", workspace=ws, browser=app["id"], profile="throwaway",
-                                 **({"url": url} if url else {}), **({"args": rest} if rest else {}))
-        except ApiError as e:
-            if e.code in ("E_BROWSER_UNSUPPORTED", "E_NOT_FOUND", "E_UNKNOWN_METHOD", "E_FORBIDDEN", "E_BAD_BROWSER"):
-                return None
-            raise
-        head = f"launched {r.get('browser', app['name'])} with a throwaway profile (app {r['app']}, pid {r['pid']}) in workspace {ws}"
-        if a.get("screenshot") is False:
-            return self._text(head)
-        self._wait_first_window(ws, before)
-        return self._shot_parts(self._shot(ws, {}), prefix=head + "; ")
-
-    def call_tool(self, name: str, a: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def call_tool(self, name: str, a: Dict[str, Any], meta: Any = None) -> List[Dict[str, Any]]:
         if name not in TOOL_NAMES:
             raise ApiError("E_UNKNOWN_TOOL", f"unknown tool {name}")
-        spec = next(t for t in TOOLS if t["name"] == name)
-        missing = [k for k in spec["inputSchema"].get("required", []) if k not in a]
+        if not isinstance(a, dict):
+            raise ApiError("E_BAD_ARGS", "'arguments' must be an object")
+        schema = next(t for t in TOOLS if t["name"] == name)["inputSchema"]
+        identity = self.identity(meta)
+        ws = None
+        if "workspace" in schema["properties"] and name not in mcp_ext.FILE_NAMES:
+            ws = a.get("workspace") or self._default(identity)
+            if not ws:
+                raise ApiError("E_WORKSPACE_REQUIRED", "call ensure_workspace first and pass the returned name as "
+                               "'workspace'")
+        missing = [k for k in schema["required"] if k != "workspace" and k not in a]
         if missing:
             raise ApiError("E_BAD_ARGS", f"missing required argument(s): {', '.join(missing)}")
         for k, v in a.items():                 # enum validation (the schema is advisory for some clients)
-            en = spec["inputSchema"]["properties"].get(k, {}).get("enum")
+            en = schema["properties"].get(k, {}).get("enum")
             if en and v not in en:
                 raise ApiError("E_BAD_ARGS", f"{k} must be one of {en}")
-        c = self.client
-        if name == "list_workspaces":
-            res = c.call("workspace.list", **self._ck())
-            lines = []
-            for w in res["workspaces"]:
-                d = w["display"]
-                mark = "  <- yours" if self.auto and w["name"].lower() == self.my_name.lower() else ""
-                lines.append(f"- {w['name']}: {w['state']}, {d['width']}x{d['height']}, agent={w['agent']['label']}, "
-                             f"input={w['input_mode']}, windows={w['activity']['window_count']}{mark}")
-            if self.auto and not any(w["name"].lower() == self.my_name.lower() for w in res["workspaces"]):
-                lines.append(f"(your workspace '{self.my_name}' does not exist yet: it is created automatically "
-                             "on your first graphical tool call)")
-            return self._text("\n".join(lines) or "No workspaces yet. Ask the user to create one "
-                              "(agent-workspaces create --name NAME --agent KIND) or call ensure_workspace.")
-        if name == "ensure_workspace":
-            kw = {k: a[k] for k in ("width", "height") if a.get(k)}
-            w = self.ensure(a.get("name"), **kw)
-            d = w["display"]
-            return self._text(f"workspace '{w['name']}' {'created' if w['created'] else 'attached'} "
-                              f"({w['state']}, {d['width']}x{d['height']})")
         if name == "wait":
             time.sleep(min(max(float(a["seconds"]), 0), 30))
             return self._text("waited")
+        if name in mcp_ext.FILE_NAMES:            # the real filesystem, as this process's user: no daemon involved
+            return mcp_ext.call_file(name, a)
+        target = (a.get("name") or self._default(identity)) if name == "ensure_workspace" else ws
+        client = self.client_class(identity=self._identity_for(identity, target),
+                                   timeout=max(MIN_TIMEOUT, mcp_ext.wait_seconds(name, a) + 30))
         try:
-            return self._call_ws_tool(name, a)
-        except ApiError as e:
-            gone = (e.code == "E_NOT_FOUND" and "workspace" in e.message.lower()) or \
-                e.code in ("E_NO_CREDENTIALS", "E_UNAUTHENTICATED")    # destroyed meanwhile: its credential went with it
-            if gone and self._ws_cache and not a.get("workspace") and self.auto:
-                self._ws_cache = None          # destroyed meanwhile: create/attach again, once
-                return self._call_ws_tool(name, a)
-            raise
+            with self._connecting:        # parallel first calls must not each start a daemon
+                client.connect()
+            if name == "list_workspaces":
+                return self._list_workspaces(client)
+            if name == "ensure_workspace":
+                return self._ensure_workspace(client, a, identity)
+            c = WorkspaceClient(client, name, self.pinned)
+            out = self._ws_tool(c, name, ws, a)
+            if c.stopped:
+                out = out + self._text(f"Stopped (not deleted) to stay within the workspace limit: "
+                                       f"{', '.join(c.stopped)}")
+            return out
+        finally:
+            client.close()
 
     # ---- JSON-RPC
     def handle(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+        mid, method = msg.get("id"), msg.get("method")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
         if method == "initialize":
             want = params.get("protocolVersion")
             ver = want if want in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
@@ -500,35 +473,53 @@ class Server:
                 "protocolVersion": ver, "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "agent-workspaces", "version": __version__},
                 "instructions": INSTRUCTIONS}}
-        if method in ("notifications/initialized", "notifications/cancelled") or (
-                method and method.startswith("notifications/")):
+        if isinstance(method, str) and method.startswith("notifications/"):
             return None
         if method == "ping":
             return {"jsonrpc": "2.0", "id": mid, "result": {}}
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}}
+            return {"jsonrpc": "2.0", "id": mid, "result": {"tools": self.tools()}}
         if method == "tools/call":
-            name, args = params.get("name"), params.get("arguments") or {}
             try:
-                content = self.call_tool(name, args)
+                content = self.call_tool(params.get("name"), params.get("arguments") or {}, params.get("_meta"))
                 return {"jsonrpc": "2.0", "id": mid, "result": {"content": content, "isError": False}}
             except ApiError as e:
-                hint = (" Stop sending input: the user took over this workspace. Wait and poll workspace_status."
-                        if e.code == "E_PAUSED" else "")
-                return {"jsonrpc": "2.0", "id": mid, "result": {
-                    "content": [{"type": "text", "text": f"{e.code}: {e.message}.{hint}" if hint else
-                                 f"{e.code}: {e.message}"}], "isError": True}}
-            except (KeyError, TypeError, ValueError) as e:
-                return {"jsonrpc": "2.0", "id": mid, "result": {
-                    "content": [{"type": "text", "text": f"bad arguments: {e!r}"}], "isError": True}}
+                text = f"{e.code}: {e.message}"
+                if e.code == "E_DISCONNECTED":
+                    text += (" A command may still have run: workspace_status lists running and recently finished jobs "
+                             "(job_status reads their output), so look there before running it again.")
+                if e.code == "E_PAUSED":
+                    text += ". Stop sending input: the user took over this workspace. Wait and poll workspace_status."
+            except (TypeError, ValueError) as e:
+                text = f"E_BAD_ARGS: bad arguments: {e!r}"
+            except Exception as e:          # noqa: BLE001  (a call that is never answered hangs the agent)
+                text = f"E_INTERNAL: {type(e).__name__}: {e}"
+            return {"jsonrpc": "2.0", "id": mid,
+                    "result": {"content": self._text(text), "isError": True}}
         if mid is not None:
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {method}"}}
         return None
 
 
-def run(default_workspace: Optional[str] = None) -> int:
-    srv = Server(default_workspace)
-    for line in sys.stdin:
+def run(default_workspace: Optional[str] = None, server: Optional[Server] = None, stdin=None, stdout=None) -> int:
+    """Serve stdio. Each tool call runs in its own thread: a slow one blocks nothing."""
+    srv = server or Server(default_workspace)
+    stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
+    writing = threading.Lock()
+    calls: List[threading.Thread] = []
+
+    def answer(msg):
+        resp = srv.handle(msg)
+        if resp is None:
+            return
+        with writing:
+            try:
+                stdout.write(json.dumps(resp, separators=(",", ":")) + "\n")
+                stdout.flush()
+            except (OSError, ValueError):
+                pass                        # the client is gone
+
+    for line in stdin:
         line = line.strip()
         if not line:
             continue
@@ -536,10 +527,17 @@ def run(default_workspace: Optional[str] = None) -> int:
             msg = json.loads(line)
         except ValueError:
             continue
-        resp = srv.handle(msg)
-        if resp is not None:
-            sys.stdout.write(json.dumps(resp, separators=(",", ":")) + "\n")
-            sys.stdout.flush()
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("method") != "tools/call":
+            answer(msg)
+            continue
+        t = threading.Thread(target=answer, args=(msg,), daemon=True)
+        t.start()
+        calls = [c for c in calls if c.is_alive()] + [t]
+    end = time.monotonic() + EOF_GRACE
+    for t in calls:
+        t.join(max(0.0, end - time.monotonic()))
     return 0
 
 

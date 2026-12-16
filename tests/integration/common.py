@@ -34,7 +34,10 @@ def _spawn_daemon(extra_env=None):
            "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}",
            "DBUS_SESSION_BUS_ADDRESS": os.environ.get("DBUS_SESSION_BUS_ADDRESS",
                                                       f"unix:path=/run/user/{os.getuid()}/bus"),
-           "LANG": "C.UTF-8"}   # NB: no WAYLAND_DISPLAY / DISPLAY: the daemon never needs the host display
+           "LANG": "C.UTF-8",   # NB: no WAYLAND_DISPLAY / DISPLAY: the daemon never needs the host display
+           "AW_SHELL_BUS": "unix:path=/nonexistent",        # never your GNOME Shell
+           # the daemon sweeps authorised profile copies it does not know: never in your real data dir
+           "XDG_DATA_HOME": os.path.join(BASE, "data")}
     env.update(extra_env or {})
     DAEMON = subprocess.Popen([sys.executable, "-m", "aw.daemon"], env=env, cwd=ROOT,
                               stdout=open(os.path.join(BASE, "daemon.log"), "wb"), stderr=subprocess.STDOUT,

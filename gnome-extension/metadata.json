@@ -1,9 +1,15 @@
 {
   "uuid": "agent-workspaces@agentworkspaces.dev",
   "name": "AgentWorkspaces",
-  "description": "Optional navigation for AgentWorkspaces: Ctrl+Shift+Alt+Up goes up to the AgentWorkspaces desktop, stacked above your personal workspaces, and Ctrl+Shift+Alt+Down comes back. The AgentWorkspaces service works without this extension.",
-  "shell-version": ["50"],
+  "description": "A row of agent desktops above your own, one for each AgentWorkspaces agent workspace: Ctrl+Alt+Up goes up to it, Ctrl+Alt+Down comes back, Ctrl+Alt+Left/Right move along it. Apps an agent launches are ordinary GNOME windows there, and never take your keyboard focus or appear on your desktops.",
+  "shell-version": [
+    "50"
+  ],
   "settings-schema": "org.gnome.shell.extensions.agent-workspaces",
   "url": "https://github.com/crossainthero-lab/AgentWorkspaces",
-  "version-name": "0.1.0"
+  "version-name": "0.3.0",
+  "session-modes": [
+    "user",
+    "unlock-dialog"
+  ]
 }

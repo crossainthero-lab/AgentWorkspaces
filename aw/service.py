@@ -25,6 +25,8 @@ def alive(path: str | None = None) -> bool:
     try:
         s.connect(path or paths.api_socket())
         return True
+    except BlockingIOError:      # a full listen queue: someone is listening
+        return True
     except OSError:
         return False
     finally:

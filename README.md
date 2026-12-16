@@ -1,62 +1,68 @@
 # AgentWorkspaces
 
-Give AI agents their own graphical workspace, so computer use, screenshots and app driving never move your real mouse, steal your focus or touch your windows.
+A desktop workspace manager for AI agents on Ubuntu GNOME. Agents run natively as you: same HOME, files, apps, browser profiles, network, GPU, terminal and session bus. The only separation is graphical: an agent's app windows appear on that agent's own GNOME Shell workspace, through the GNOME extension and a per-workspace Wayland relay (`aw/wlproxy.py`), instead of on your desktop. The relay also keeps agent input away from your pointer and keyboard focus. You can switch into any agent workspace, watch it, take over, and hand control back.
 
-Each workspace is a separate headless Wayland compositor (labwc/wlroots) running on the same kernel and GPU as your desktop. An agent's clicks and keystrokes go only through that compositor's own virtual-input protocols. The agent tools have no code path to your personal session.
+## Install
 
-![An agent working in its own workspace](docs/media/workspace-research.png)
-
-* Target: Ubuntu GNOME on Wayland (developed and tested on Ubuntu 26.04, GNOME Shell 50, an NVIDIA GPU).
-* Graphical isolation is not filesystem or network isolation, and the API credentials do not stop a hostile program running as you. Apps can optionally run in a bubblewrap sandbox (`--sandbox`). Read [docs/security-model.md](docs/security-model.md) for exactly what is and is not covered.
-* Status: early (0.1). What is tested and what is not is listed in [docs/testing.md](docs/testing.md) and [docs/limitations.md](docs/limitations.md).
-
-## What you get
-
-| | |
-|---|---|
-| `agent-workspaces` CLI + daemon | create, rename, assign to an agent, list, launch apps, screenshot, windows, click/move/type/key/scroll, display info, window actions, pause/resume agent input, enter, destroy |
-| MCP server (stdio) | screenshot, windows, launch app, mouse, keyboard, scroll, window actions, display info, status. Bound to the workspace assigned to the calling agent |
-| Viewer window | one GTK4 window for all workspaces: sidebar, live overview, Agent / Paused / You control ("You" forwards your mouse and keyboard), approvals and grants, create / stop / close. No GNOME extension needed ([docs/viewer.md](docs/viewer.md)) |
-| Optional GNOME extension | Ctrl+Shift+Alt+Up goes up to the agent desktop (stacked above your personal ones), Ctrl+Shift+Alt+Down comes back; the Super overview shows the agent desktop as one more thumbnail in your own row, first. Separate, opt-in, restores your previous shortcuts. See [gnome-extension/](gnome-extension/README.md) |
-| Local API v2 | JSON lines over a unix socket, with events; every request carries a credential (per-workspace token for agents, admin token for you). Spec: [docs/api.md](docs/api.md) |
-| Browsers, windows, audio | `launch-browser` (private throwaway/agent profiles; a copy of your signed-in profile only after you approve it in a terminal), one window list for Wayland and XWayland windows with move/resize, a private audio sink per workspace you can record: [browsers](docs/browsers.md), [windows](docs/windows.md), [audio](docs/audio.md), [compatibility](docs/compatibility.md) |
-| Per-agent integration | Claude Code, Codex, Antigravity, Hermes Agent, each opt-in and reversible: [docs/integrations.md](docs/integrations.md) |
-
-## Install (user level, no root, nothing in GNOME changes)
-
-```bash
-git clone -b feat/release-agents https://github.com/crossainthero-lab/AgentWorkspaces && cd AgentWorkspaces   # main only has the README until the PRs are merged
-sudo apt install labwc          # the only package that needs root, if you do not have it yet
-./install.sh --dry-run          # optional: prints every change, writes nothing
-./install.sh                    # copies to ~/.local/share/agent-workspaces, links ~/.local/bin/agent-workspaces
-agent-workspaces create --name research --agent claude-code
-agent-workspaces launch research -- gnome-text-editor
-agent-workspaces screenshot research -o research.png
-agent-workspaces enter research
+```sh
+./install.sh                          # the service and CLI
+gnome-extension/install.sh            # the GNOME Shell extension
 ```
 
-The service (daemon) starts on demand when an agent or the CLI needs it and exits when idle. To keep it running, which the GNOME extension and the viewer like: `./install.sh --enable-service` (reverse: `./uninstall.sh`, or `systemctl --user disable --now agent-workspaces.service`).
+Log out and back in once, so GNOME Shell loads the extension, then enable it:
 
-Optional GNOME Shell extension (Ctrl+Shift+Alt+Up goes up to the AgentWorkspaces desktop, Ctrl+Shift+Alt+Down comes back; with nothing running, the first Up creates a default `agents` desktop; no popups; GNOME's own Ctrl+Alt shortcuts stay as they are; while enabled it takes over GNOME's Ctrl+Shift+Alt+Up/Down (move window) and restores them when disabled):
-
-```bash
-gnome-extension/install.sh      # copies files and compiles the schema, enables nothing
-# log out and in once: on Wayland GNOME only discovers a newly installed extension at login
+```sh
 gnome-extensions enable agent-workspaces@agentworkspaces.dev
 ```
 
-If `gsettings get org.gnome.shell disable-user-extensions` prints `true`, no user extension loads at all; set it to `false` first. Disable with `gnome-extensions disable agent-workspaces@agentworkspaces.dev`. Install, status, uninstall and restore commands for the Claude Code and Hermes integrations: [docs/RELEASE.md](docs/RELEASE.md).
+Uninstall with `./uninstall.sh`; the extension is removed with `gnome-extension/install.sh --uninstall`.
 
-Remove everything with `./uninstall.sh` (`--stop-workspaces`, `--remove-integrations` are available). Requirements: labwc, python3, systemd user session, libxkbcommon, and python3-gi with GTK4 for the viewer.
+## Usage
 
-## How it works in one paragraph
+```sh
+agent-workspaces create --name NAME  # create and start an agent workspace
+agent-workspaces launch NAME -- gnome-text-editor   # start an app on it
+agent-workspaces screenshot NAME      # save a PNG of its screen
+agent-workspaces enter NAME           # show its state (--takeover also pauses agent input)
+agent-workspaces pause NAME           # manual takeover: agent input is rejected (E_PAUSED)
+agent-workspaces resume NAME          # return control to the agent
+agent-workspaces list                 # all workspaces
+```
 
-`agent-workspaces create` starts a headless labwc with a private `XDG_RUNTIME_DIR`, a private session bus and a private `HOME`, inside its own systemd slice. The daemon talks to it with a small stdlib-only Python Wayland client: wlr-screencopy for screenshots, wlr-virtual-pointer and virtual-keyboard for input, wlr-foreign-toplevel for windows, wlr-data-control for the workspace's own clipboard, wlr-output-management for resolution and scale. Apps are launched with an environment built from scratch that points only at that compositor. Details and measurements: [docs/architecture.md](docs/architecture.md), [docs/isolation-model.md](docs/isolation-model.md), [docs/measurements.md](docs/measurements.md).
+Input and window commands (`click`, `type`, `key`, `scroll`, `drag`, `window-action`, `window-move`, `window-resize`, `window-geometry`, `clipboard`) take the workspace name first; run `agent-workspaces --help` for the full list.
 
-## Documentation
+MCP: `agent-workspaces mcp` runs the MCP server on stdio. Register it for an agent with:
 
-[architecture](docs/architecture.md) · [isolation model](docs/isolation-model.md) · [security model](docs/security-model.md) · [API](docs/api.md) · [compatibility](docs/compatibility.md) · [browsers](docs/browsers.md) · [windows](docs/windows.md) · [audio](docs/audio.md) · [agent integrations](docs/integrations.md) · [viewer](docs/viewer.md) · [GNOME extension](docs/gnome-extension.md) · [measurements](docs/measurements.md) · [testing](docs/testing.md) · [troubleshooting](docs/troubleshooting.md) · [limitations](docs/limitations.md) · [compatibility matrix](docs/compatibility-matrix.md)
+```sh
+agent-workspaces integrate claude-code install     # also: codex, antigravity, hermes
+agent-workspaces integrate claude-code status
+agent-workspaces integrate claude-code uninstall
+```
 
-## License
+Integrations are opt-in and reversible; `--dry-run` prints what an install would change.
 
-MIT.
+## Shortcuts
+
+These come from the GNOME extension (see [gnome-extension/README.md](gnome-extension/README.md)). They use GNOME's own `switch-to-workspace` keys and add no new bindings.
+
+| Key | Action |
+|---|---|
+| Ctrl+Alt+Up | go up to the first agent desktop |
+| Ctrl+Alt+Down | go back to the desktop you came from |
+| Ctrl+Alt+Left / Right | move along the agent row while you are in it, otherwise along your own desktops |
+
+The agent row sits above your desktops. Super shows the overview, with one thumbnail per running agent workspace.
+
+## Limits
+
+* X11-only apps are not supported in an agent workspace. Apps get no X11: `WAYLAND_DISPLAY` points at the workspace's relay socket.
+* An app that hands its window to an already-running instance (a browser already running on the same profile, or `gnome-text-editor` already open) opens that window on your desktop, not on the agent's.
+* The extension is loaded only after one log out and log in.
+
+## Layout
+
+* `aw/`: the daemon, CLI, MCP server, relay (`wlproxy.py`), integrations and Codex shim.
+* `gnome-extension/`: the GNOME Shell extension that places agent workspaces in the row above yours.
+* `packaging/`: systemd units for the daemon and the Codex shim.
+* `docs/`: architecture, API, integrations, the extension, testing, troubleshooting, limitations and release notes.
+* `tests/`: unit tests and the real integration and acceptance tests.

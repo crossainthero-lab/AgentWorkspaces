@@ -1,0 +1,11 @@
+[Unit]
+Description=AgentWorkspaces Codex shim (namespace tools for a local model server)
+Documentation=https://github.com/crossainthero-lab/AgentWorkspaces
+Requires=agent-workspaces-codex-shim.socket
+After=agent-workspaces-codex-shim.socket
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/agent-workspaces/bin/agent-workspaces codex-shim
+# No Restart=: it exits when idle and the socket starts it again on the next request.
+TimeoutStopSec=10

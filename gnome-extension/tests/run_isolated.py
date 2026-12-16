@@ -1,618 +1,231 @@
-#!/usr/bin/python3
-"""Isolated-session test for the AgentWorkspaces GNOME Shell extension.
+#!/usr/bin/python3 -I
+"""The extension alone in a plain GNOME Shell: keys, the service, the lock screen, disable, and the migration.
 
-Starts ONE headless GNOME Shell (gnome-shell --headless, no X11) that is cut off from the user's session:
-  * env -i with a private HOME, XDG_{CONFIG,CACHE,DATA}_HOME and XDG_RUNTIME_DIR under a private base dir
-  * GSETTINGS_BACKEND=keyfile (the user's dconf is never read or written)
-  * private session bus AND private "system" bus (the real system bus, GDM, logind, polkit are unreachable)
-  * extension installed only into the private XDG_DATA_HOME
-Key presses are injected through a Clutter virtual keyboard INSIDE that shell. Nothing is sent to the host.
-Prints PASS/FAIL per check. Exit code 0 only if all checks pass.
+One ISOLATED headless GNOME Shell (gnome_session.Session: private D-Bus, private HOME, keyfile settings, input through the
+shell's own virtual devices; nothing touches the real session), with no other extension. The AgentWorkspaces service is a
+stand-in (gnome_session.FakeService). The settings start as an earlier version of the extension left them after a crash:
+accelerators removed from two GNOME keys and recorded in `backup`. run_layers.py covers the agent row itself next to the
+developer's extensions.
 
-Usage: tests/run_isolated.py [--keep] [--coexist]
-
---coexist: instead of the full suite, run a shorter check with desktop-cube and tilingshell (read-only copies of
-the locally installed extensions, enabled ONLY in the private session) loaded next to this extension.
+    run_isolated.py [--out DIR] [--keep]
 """
 import json
 import os
-import shutil
-import signal
-import socket
-import subprocess
 import sys
-import threading
 import time
 
-import gi
-from gi.repository import Gio, GLib
-
 HERE = os.path.dirname(os.path.abspath(__file__))
-EXT_SRC = os.path.dirname(HERE)
-UUID = "agent-workspaces@agentworkspaces.dev"
-BASE = f"/run/user/{os.getuid()}/aw-ext-test"
-HOME, CFG, CACHE, DATA, RT, BUS = (f"{BASE}/{d}" for d in ("home", "cfg", "cache", "data", "rt", "bus"))
-DISPLAY_NAME = "aw-gs"
-KEYFILE = f"{CFG}/glib-2.0/settings/keyfile"
+sys.path[:0] = [HERE]
+from gnome_session import Session, FakeService, UUID  # noqa: E402
+
+E = f"Main.extensionManager.lookup('{UUID}').stateObj"
+OUT = sys.argv[sys.argv.index("--out") + 1] if "--out" in sys.argv else None
 RESULTS = []
-PROCS = []  # (name, Popen)  every process this script starts; cleaned by exact handle
+WM = "org.gnome.desktop.wm.keybindings"
+GNOME_KEYS = {
+    "switch-to-workspace-up": ["<Control><Alt>Up"],
+    "switch-to-workspace-down": ["<Control><Alt>Down"],
+    "switch-to-workspace-left": ["<Super>Page_Up", "<Super>KP_Prior", "<Super><Alt>Left", "<Control><Alt>Left"],
+    "switch-to-workspace-right": ["<Super>Page_Down", "<Super>KP_Next", "<Super><Alt>Right", "<Control><Alt>Right"],
+}
+VERTICAL = "global.workspace_manager.override_workspace_layout(Meta.DisplayCorner.TOPLEFT, false, {}, {}); return 1"
 
 
 def check(name, ok, detail=""):
     RESULTS.append((name, bool(ok)))
-    print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"   [{detail}]" if detail else ""), flush=True)
+    print(("PASS " if ok else "FAIL ") + name + (f"   [{detail}]" if detail else ""), flush=True)
 
 
-sys.path.insert(0, HERE)
-from gnome_session import assert_private_bus  # noqa: E402
+class Shell:
+    def __init__(self, s):
+        self.s = s
 
+    def st(self):
+        return json.loads(self.s.eval(f"return {E}.State()"))
 
-def private_env(extra=None):
-    e = {"PATH": "/usr/bin:/bin", "HOME": HOME, "XDG_CONFIG_HOME": CFG, "XDG_CACHE_HOME": CACHE,
-         "XDG_DATA_HOME": DATA, "XDG_RUNTIME_DIR": RT, "XDG_DATA_DIRS": "/usr/share",
-         "XDG_CONFIG_DIRS": "/etc/xdg", "GSETTINGS_BACKEND": "keyfile", "LANG": "C.UTF-8",
-         "DBUS_SESSION_BUS_ADDRESS": f"unix:path={BUS}/session.sock",
-         "DBUS_SYSTEM_BUS_ADDRESS": f"unix:path={BUS}/system.sock", "GIO_USE_VFS": "local",
-         "NO_AT_BRIDGE": "1", "XDG_SESSION_TYPE": "wayland", "XDG_CURRENT_DESKTOP": "GNOME"}
-    e.update(extra or {})
-    assert_private_bus(e["DBUS_SESSION_BUS_ADDRESS"], BASE)      # SAFETY: never the real bus
-    assert_private_bus(e["DBUS_SYSTEM_BUS_ADDRESS"], BASE)
-    return e
+    def where(self):
+        """('agent', id) or ('desktop', index)"""
+        x = self.st()
+        return ("agent", x["active_agent"]) if x["agent_active"] else ("desktop", x["shell_active"])
 
+    def settle(self):
+        Session.wait(lambda: not self.s.eval(f"return !!{E}._transition?.running"), 6, 0.1)
+        time.sleep(0.35)
 
-def start(name, argv, env, logfile):
-    p = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=open(logfile, "ab"),
-                         stderr=subprocess.STDOUT, start_new_session=True)
-    PROCS.append((name, p))
-    return p
+    def press(self, *keys):
+        self.s.chord(*keys)
+        time.sleep(0.3)
+        self.settle()
 
+    def ctrl_alt(self, key):
+        self.press("Control_L", "Alt_L", key)
 
-def stop(p, name="", timeout=6):
-    if p.poll() is None:
-        p.terminate()
-        try:
-            p.wait(timeout)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait(5)
+    def active(self):
+        return self.s.eval("return global.workspace_manager.get_active_workspace_index()")
 
+    def goto(self, i):
+        self.s.eval(f"global.workspace_manager.get_workspace_by_index({i}).activate(global.get_current_time()); return 1")
+        time.sleep(0.8)
 
-OTHERS = ["desktop-cube@schneegans.github.com", "tilingshell@ferrarodomenico.com"]
+    def overview(self, show):
+        self.s.eval(f"Main.overview.{'show' if show else 'hide'}(); return 1")
+        time.sleep(1.8 if show else 1.0)
 
+    def keys(self):
+        return {k: self.s.settings_get(WM, k) for k in [*GNOME_KEYS, "move-to-workspace-up", "move-to-workspace-down"]}
 
-def write_keyfile(extra="", others=()):
-    os.makedirs(os.path.dirname(KEYFILE), exist_ok=True)
-    # Mirrors the keybinding values of the target machine (read with `gsettings get`), applied ONLY to the
-    # private keyfile backend.
-    with open(KEYFILE, "w") as f:
-        f.write(f"""[org/gnome/shell]
-enabled-extensions=[{', '.join(repr(u) for u in [UUID, *others])}]
-disable-user-extensions=false
-
-[org/gnome/shell/extensions/agent-workspaces]
-test-hooks=true
-
-[org/gnome/desktop/wm/keybindings]
-switch-to-workspace-up=['<Control><Alt>Up']
-switch-to-workspace-down=['<Control><Alt>Down']
-move-to-workspace-up=['<Control><Shift><Alt>Up']
-move-to-workspace-down=['<Control><Shift><Alt>Down']
-switch-to-workspace-left=['<Super>Page_Up', '<Super>KP_Prior', '<Super><Alt>Left', '<Control><Alt>Left']
-switch-to-workspace-right=['<Super>Page_Down', '<Super>KP_Next', '<Super><Alt>Right', '<Control><Alt>Right']
-{extra}""")
-
-
-def read_key(group, key):
-    kf = GLib.KeyFile()
-    kf.load_from_file(KEYFILE, GLib.KeyFileFlags.NONE)
-    try:
-        return kf.get_value(group, key)
-    except GLib.Error:
-        return None
-
-
-def parse_strv(v):
-    return list(GLib.Variant.parse(GLib.VariantType('as'), v).unpack()) if v else []
-
-
-def setup_dirs():
-    shutil.rmtree(BASE, ignore_errors=True)
-    for d in (HOME, CFG, CACHE, DATA, RT, BUS):
-        os.makedirs(d, mode=0o700, exist_ok=True)
-    ext_dst = f"{DATA}/gnome-shell/extensions/{UUID}"
-    shutil.copytree(EXT_SRC, ext_dst, ignore=shutil.ignore_patterns("tests", "*.compiled", "__pycache__"))
-    subprocess.check_call(["glib-compile-schemas", f"{ext_dst}/schemas"])
-    os.makedirs(f"{BUS}/services", exist_ok=True)
-    # only the extensions service (hosts the preferences window) is activatable on the private session bus
-    shutil.copy("/usr/share/dbus-1/services/org.gnome.Shell.Extensions.service", f"{BUS}/services/")
-    for n in ("system", "session"):
-        with open(f"{BUS}/{n}.conf", "w") as f:
-            f.write(f"""<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
- "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
-<busconfig><type>session</type><keep_umask/><listen>unix:path={BUS}/{n}.sock</listen><auth>EXTERNAL</auth>
-<servicedir>{BUS}/services</servicedir>
-<policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy>
-</busconfig>""")
-
-
-def wait_for(pred, timeout, step=0.1):
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        v = pred()
-        if v:
-            return v
-        time.sleep(step)
-    return None
-
-
-def start_buses():
-    for n in ("system", "session"):
-        env = private_env({"WAYLAND_DISPLAY": DISPLAY_NAME}) if n == "session" else {"PATH": "/usr/bin:/bin", "HOME": HOME}
-        start(f"{n}-bus", ["dbus-daemon", f"--config-file={BUS}/{n}.conf", "--nofork", "--nopidfile"], env,
-              f"{BASE}/{n}-bus.log")
-    assert wait_for(lambda: os.path.exists(f"{BUS}/session.sock") and os.path.exists(f"{BUS}/system.sock"), 5)
-
-
-def start_shell():
-    logf = f"{BASE}/shell.log"
-    p = start("gnome-shell", ["gnome-shell", "--headless", "--wayland", "--no-x11", "--virtual-monitor", "1280x720",
-                              "--wayland-display", DISPLAY_NAME], private_env(), logf)
-    return p, logf
-
-
-class Hook:
-    """Client for the extension's test-only D-Bus interface on the PRIVATE session bus."""
-
-    def __init__(self):
-        self.conn = Gio.DBusConnection.new_for_address_sync(
-            f"unix:path={BUS}/session.sock",
-            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
-
-    def call(self, method, args=None, sig=None, reply=None, name="dev.agentworkspaces.ShellExtension.Test",
-             path="/dev/agentworkspaces/ShellExtension", iface="dev.agentworkspaces.ShellExtension.Test"):
-        v = GLib.Variant(sig, args) if sig else None
-        r = self.conn.call_sync(name, path, iface, method, v, GLib.VariantType(reply) if reply else None,
-                                Gio.DBusCallFlags.NONE, 8000, None)
-        return r.unpack() if r else None
-
-    def state(self):
-        return json.loads(self.call("State", reply="(s)")[0])
-
-    def press(self, *names):
-        self.call("Press", (list(names),), "(as)")
-
-    def ext_call(self, method, uuid):
-        return self.call(method, (uuid,), "(s)", name="org.gnome.Shell", path="/org/gnome/Shell",
-                         iface="org.gnome.Shell.Extensions")
-
-
-class FakeDaemon(threading.Thread):
-    """STAND-IN for agent-workspacesd: speaks the JSON-lines API (list + enter) on the private runtime dir and
-    launches the stand-in viewer with an environment that only references the isolated shell."""
-
-    def __init__(self):
-        super().__init__(daemon=True)
-        self.dir = f"{RT}/agent-workspaces"
-        os.makedirs(self.dir, mode=0o700, exist_ok=True)
-        self.path = f"{self.dir}/api.sock"
-        self.srv = socket.socket(socket.AF_UNIX)
-        self.srv.bind(self.path)
-        self.srv.listen(4)
-        self.calls = []
-        self.running = True
-
-    def run(self):
-        while self.running:
-            try:
-                c, _ = self.srv.accept()
-            except OSError:
-                return
-            with c, c.makefile("rwb") as f:
-                line = f.readline()
-                if not line:
-                    continue
-                req = json.loads(line)
-                self.calls.append(req["method"])
-                if req["method"] == "workspace.list":
-                    res = {"workspaces": [{"name": "demo", "id": "w1", "state": "running", "activity": {}}]}
-                elif req["method"] == "workspace.enter":
-                    env = {"PATH": "/usr/bin:/bin", "HOME": HOME, "XDG_RUNTIME_DIR": RT, "WAYLAND_DISPLAY": DISPLAY_NAME,
-                           "GDK_BACKEND": "wayland", "NO_AT_BRIDGE": "1", "GSETTINGS_BACKEND": "memory"}
-                    assert os.path.exists(f"{RT}/{DISPLAY_NAME}"), "isolated shell socket missing; refusing to launch"
-                    p = subprocess.Popen(["/usr/bin/python3", f"{HERE}/standin_viewer.py", req["params"].get("workspace", "demo")],
-                                         env=env, stdin=subprocess.DEVNULL, stdout=open(f"{BASE}/viewer.log", "ab"),
-                                         stderr=subprocess.STDOUT, start_new_session=True)
-                    PROCS.append(("standin-viewer", p))
-                    res = {"launched": True, "pid": p.pid}
-                else:
-                    res = {}
-                f.write((json.dumps({"v": 2, "id": req.get("id"), "ok": True, "result": res}) + "\n").encode())
-                f.flush()
-
-    def close(self):
-        self.running = False
-        try:
-            self.srv.close()
-        except OSError:
-            pass
-        try:
-            os.unlink(self.path)
-        except OSError:
-            pass
-
-
-def settle(t=0.9):
-    time.sleep(t)
-
-
-def main_coexist():
-    src_root = os.path.expanduser("~/.local/share/gnome-shell/extensions")
-    setup_dirs()
-    for u in OTHERS:
-        shutil.copytree(f"{src_root}/{u}", f"{DATA}/gnome-shell/extensions/{u}")  # private copy; source untouched
-    # a foreign extension binding the same accelerator as ours, to prove it is reported and left alone
-    write_keyfile(extra="[org/gnome/shell/extensions/tilingshell]\nmove-window-up=['<Control><Shift><Alt>Down']\n", others=OTHERS)
-    start_buses()
-    shell, logf = start_shell()
-    hook = None
-
-    def ready():
-        nonlocal hook
-        if shell.poll() is not None:
-            raise SystemExit("gnome-shell exited early")
-        try:
-            hook = Hook()
-            return hook.state()
-        except GLib.Error:
-            return None
-    check("shell starts with desktop-cube + tilingshell + this extension", wait_for(ready, 40, 0.5) is not None)
-    FakeDaemon().start()      # the stand-in service lists one running workspace, so going up is allowed
-    settle(2.5)
-    hook.call("HideOverview")
-    settle(1)
-    listed = hook.call("ListExtensions", None, None, "(a{sa{sv}})", name="org.gnome.Shell", path="/org/gnome/Shell",
-                       iface="org.gnome.Shell.Extensions")[0]
-    states = {u: listed.get(u, {}).get("state") for u in [UUID, *OTHERS]}
-    check("all three extensions are ENABLED (state 1)", all(v == 1 for v in states.values()), str(states))
-    pe_env = {"PATH": "/usr/bin:/bin", "HOME": HOME, "XDG_RUNTIME_DIR": RT, "WAYLAND_DISPLAY": DISPLAY_NAME,
-              "GDK_BACKEND": "wayland", "NO_AT_BRIDGE": "1", "GSETTINGS_BACKEND": "memory"}
-    start("personal-window", ["/usr/bin/python3", f"{HERE}/standin_viewer.py", "personal window",
-                              "dev.agentworkspaces.TestPersonal"], pe_env, f"{BASE}/personal.log")
-    wait_for(lambda: any(w["app_id"] == "dev.agentworkspaces.TestPersonal" for w in hook.state()["windows"]), 20, 0.5)
-    settle(0.5)
-    s0 = hook.state()["active"]
-    hook.press("Control_L", "Shift_L", "Alt_L", "Up")
-    settle(1.4)
-    st = hook.state()
-    smp = st["slide_samples"]
-    check("Ctrl+Shift+Alt+Up goes up next to desktop-cube/tilingshell and slides vertically, stacked above (not the cube)",
-          st["active"] == s0 + 1 and len(smp) >= 3 and smp[0] == -720 and smp[-1] == 0, f"active={st['active']} first={smp[:1]}")
-    hook.press("Control_L", "Shift_L", "Alt_L", "Down")
-    settle(1.4)
-    st = hook.state()
-    check("return works next to them", st["active"] == s0 and st["slide_samples"][:1] == [720])
-    hook.press("Control_L", "Alt_L", "Right")
-    settle(1.5)
-    check("Ctrl+Alt+Right still switches (desktop-cube's own animation)", hook.state()["active"] == s0 + 1)
-    log = open(logf, errors="replace").read()
-    errs = [l for l in log.splitlines() if "JS ERROR" in l and ("agent-workspaces" in l or "AgentWorkspaces" in l)]
-    st = hook.state()
-    check("another extension's binding on our accelerator is reported and not modified",
-          any("tilingshell.move-window-up" in c for c in st["conflicts"]) and
-          parse_strv(read_key("org/gnome/shell/extensions/tilingshell", "move-window-up")) == ["<Control><Shift><Alt>Down"],
-          str([c for c in st["conflicts"] if "tilingshell" in c]))
-    check("no JS errors attributed to this extension", not errs, errs[0][:160] if errs else "")
-    cube_err = [l for l in log.splitlines() if "JS ERROR" in l][:2]
-    print("info: other JS errors in shell log:", cube_err or "none")
-    return 0
-
-
-def main_prefs(out):
-    """Open the preferences window inside the isolated shell and save a screenshot of it."""
-    setup_dirs()
-    write_keyfile(extra="[org/gnome/shell/keybindings]\nshow-screen-recording-ui=['<Control><Shift><Alt>Down']\n")
-    start_buses()
-    shell, logf = start_shell()
-    hook = None
-
-    def ready():
-        nonlocal hook
-        if shell.poll() is not None:
-            raise SystemExit("gnome-shell exited early")
-        try:
-            hook = Hook()
-            return hook.state()
-        except GLib.Error:
-            return None
-    check("shell started", wait_for(ready, 40, 0.5) is not None)
-    FakeDaemon().start()
-    settle(2)
-    hook.call("HideOverview")
-    hook.call("ExtOpenPrefs") if False else None
-    hook.conn.call_sync("org.gnome.Shell", "/org/gnome/Shell", "org.gnome.Shell.Extensions", "OpenExtensionPrefs",
-                        GLib.Variant("(ssa{sv})", (UUID, "", {})), None, Gio.DBusCallFlags.NONE, 8000, None)
-    settle(5)
-    hook.call("ClearNotifications")  # the headless shell's own "Screen Lock disabled" notice is not part of the UI
-    settle(1.5)
-    hook.call("Screenshot", (out,), "(s)", reply="(s)")
-    settle(2)
-    check("prefs screenshot written", os.path.exists(out) and os.path.getsize(out) > 1000, out)
-    # ---- what the prefs window does when a shortcut is captured / reset: write the setting. Check the extension
-    # reacts live. (Pointer/keyboard driving of the prefs window itself is NOT automated, see docs.)
-    grp, key = "org/gnome/shell/extensions/agent-workspaces", "enter-shortcut"
-    hook.call("SetShortcut", ("enter-shortcut", ["<Control><Alt>e"]), "(sas)")
-    settle(1.2)
-    st = hook.state()
-    check("changing the enter shortcut re-binds live and GNOME's Ctrl+Shift+Alt+Up (move window up) is restored (no longer ours)",
-          st["keys"]["move-to-workspace-up"] == ["<Control><Shift><Alt>Up"] and
-          st["keys"]["move-to-workspace-down"] == [], str(st["keys"]))
-    s0 = st["active"]
-    hook.press("Control_L", "Alt_L", "e")
-    settle(1.4)
-    check("the new accelerator Ctrl+Alt+E enters the agent workspace", hook.state()["active"] != s0)
-    hook.press("Control_L", "Shift_L", "Alt_L", "Down")
-    settle(1.2)
-    hook.call("SetShortcut", ("enter-shortcut", ["<Control><Alt>Up"]), "(sas)")
-    settle(1.2)
-    check("a user who sets the shortcut to GNOME's Ctrl+Alt+Up takes switch-to-workspace-up over (exact match only), and nothing else",
-          hook.state()["keys"]["move-to-workspace-up"] == ["<Control><Shift><Alt>Up"] and hook.state()["keys"]["switch-to-workspace-up"] == []
-          and hook.state()["keys"]["switch-to-workspace-down"] == ["<Control><Alt>Down"], str(hook.state()["keys"]))
-    hook.call("SetShortcut", ("enter-shortcut", ["<Control><Shift><Alt>Up"]), "(sas)")
-    settle(1.2)
-    check("setting it back to the default restores Ctrl+Alt+Up and takes Ctrl+Shift+Alt+Up over again",
-          hook.state()["keys"]["switch-to-workspace-up"] == ["<Control><Alt>Up"] and hook.state()["keys"]["move-to-workspace-up"] == [])
-    return 0
+    def shot(self, name):
+        if OUT:
+            self.s.shot(os.path.join(OUT, f"isolated-{name}.png"))
 
 
 def main():
-    keep = "--keep" in sys.argv
-    if "--prefs" in sys.argv:
-        try:
-            return main_prefs(sys.argv[sys.argv.index("--prefs") + 1])
-        finally:
-            cleanup()
-    if "--coexist" in sys.argv:
-        try:
-            return main_coexist()
-        finally:
-            cleanup()
-    # ---- safety: refuse to run if any inherited display variable could leak into children
-    print("planned shell env (private):", json.dumps({k: v for k, v in private_env().items() if k in
-          ("HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS", "GSETTINGS_BACKEND")}))
-    host_rt = f"/run/user/{os.getuid()}"
-    pe = private_env()
-    check("private env has no host display/bus", all(k not in pe for k in ("WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY"))
-          and pe["XDG_RUNTIME_DIR"] != host_rt and f"{BASE}/" in pe["DBUS_SYSTEM_BUS_ADDRESS"]
-          and f"{BASE}/" in pe["DBUS_SESSION_BUS_ADDRESS"] and "system_bus_socket" not in pe["DBUS_SYSTEM_BUS_ADDRESS"])
-    setup_dirs()
-    write_keyfile()
-    original = {k: parse_strv(read_key("org/gnome/desktop/wm/keybindings", k))
-                for k in ("switch-to-workspace-up", "switch-to-workspace-down", "move-to-workspace-up", "move-to-workspace-down", "switch-to-workspace-left",
-                          "switch-to-workspace-right")}
-    daemon = None
+    if OUT:
+        os.makedirs(OUT, exist_ok=True)
+    # as an earlier version left them: Ctrl+Shift+Alt+Up/Down taken out and recorded; <Super>Up added by the user since
+    backup = json.dumps({k: {"before": [a], "removed": [a]} for k, a in (
+        ("move-to-workspace-up", "<Control><Shift><Alt>Up"), ("move-to-workspace-down", "<Control><Shift><Alt>Down"))})
+    s = Session(monitors=("1280x720",), keep="--keep" in sys.argv,
+                own_settings=f"[org/gnome/shell/extensions/agent-workspaces]\ntest-hooks=true\nbackup='{backup}'\n",
+                extra_keyfile=f"[{WM.replace('.', '/')}]\nmove-to-workspace-up=['<Super>Up']\nmove-to-workspace-down=@as []\n")
     try:
-        start_buses()
-        shell, logf = start_shell()
-        hook = None
+        s.start()
+        r = Shell(s)
+        time.sleep(2.0)
+        s.eval("Main.overview.hide(); return 1")
+        time.sleep(1.0)
 
-        def ready():
-            nonlocal hook
-            if shell.poll() is not None:
-                raise SystemExit("gnome-shell exited early; see " + logf)
-            try:
-                hook = Hook()
-                return hook.state()
-            except GLib.Error:
-                return None
-        st = wait_for(ready, 40, 0.5)
-        check("isolated shell started and extension exposes test hook", st is not None)
-        if st is None:
-            print(open(logf).read()[-3000:])
-            return finish(keep)
-        settle(1.5)
-        hook.call("HideOverview")  # a headless shell with no windows starts in the Overview
-        settle(1.0)
-        # a personal window on workspace 0 (stand-in app), so GNOME keeps that workspace like a real desktop
-        pe_env = {"PATH": "/usr/bin:/bin", "HOME": HOME, "XDG_RUNTIME_DIR": RT, "WAYLAND_DISPLAY": DISPLAY_NAME,
-                  "GDK_BACKEND": "wayland", "NO_AT_BRIDGE": "1", "GSETTINGS_BACKEND": "memory"}
-        assert os.path.exists(f"{RT}/{DISPLAY_NAME}")
-        start("personal-window", ["/usr/bin/python3", f"{HERE}/standin_viewer.py", "personal window",
-                                  "dev.agentworkspaces.TestPersonal"], pe_env, f"{BASE}/personal.log")
-        wait_for(lambda: any(w["app_id"] == "dev.agentworkspaces.TestPersonal" for w in hook.state()["windows"]), 20, 0.5)
-        settle(0.5)
-        st = hook.state()
-        check("personal stand-in window is on workspace 0", any(w["app_id"] == "dev.agentworkspaces.TestPersonal" and w["ws"] == 0
-                                                                 for w in st["windows"]))
+        # ---- migration
+        k = r.keys()
+        check("migration: GNOME gets back the accelerators an earlier version removed, and keeps the one added since",
+              sorted(k["move-to-workspace-up"]) == ["<Control><Shift><Alt>Up", "<Super>Up"] and
+              k["move-to-workspace-down"] == ["<Control><Shift><Alt>Down"], json.dumps(k))
+        check("migration: the backup is cleared", r.st()["backup"] == "")
+        check("GNOME's workspace switching keys are left exactly as they were", all(k[x] == v for x, v in GNOME_KEYS.items()),
+              json.dumps(k))
 
-        # ---- bindings: taken over while enabled, original accelerators recorded
-        up_now, down_now = st["keys"]["move-to-workspace-up"], st["keys"]["move-to-workspace-down"]
-        check("GNOME's Ctrl+Shift+Alt+Up/Down (move window up/down, the accelerators we use) are removed from wm keybindings while enabled", up_now == [] and down_now == [],
-              f"up={up_now} down={down_now}")
-        check("GNOME's own Ctrl+Alt+Up/Down (switch workspace) are NOT touched", st["keys"]["switch-to-workspace-up"] == original["switch-to-workspace-up"]
-              and st["keys"]["switch-to-workspace-down"] == original["switch-to-workspace-down"], str((st["keys"]["switch-to-workspace-up"], st["keys"]["switch-to-workspace-down"])))
-        check("Left/Right keybindings untouched", st["keys"]["switch-to-workspace-left"] == original["switch-to-workspace-left"]
-              and st["keys"]["switch-to-workspace-right"] == original["switch-to-workspace-right"])
-        bk = json.loads(st["backup"]) if st["backup"] else {}
-        check("backup recorded before change (survives a crash)",
-              bk.get("move-to-workspace-up", {}).get("before") == original["move-to-workspace-up"] and
-              bk.get("move-to-workspace-down", {}).get("before") == original["move-to-workspace-down"])
-        check("animations enabled in isolated shell", st["animations"] is True)
+        # ---- a window of yours, so that there is a desktop and GNOME's trailing empty one
+        s.launch([sys.executable, os.path.join(HERE, "standin_app.py"), "Mine", "dev.agentworkspaces.TestPersonal"], "p.log")
+        # (mapped and focused, not only created: leaving while it is still on its way would make GNOME announce it as ready)
+        Session.wait(lambda: r.st()["focus"] == "Mine", 20, 0.3)
+        time.sleep(1.0)
 
-        # ---- 1) NO service and no way to start one or to open a viewer without it: nothing to show, so nothing happens (log only).
-        #         (With a startable service Ctrl+Shift+Alt+Up always goes up: see run_silent.py.)
-        s0 = st["active"]
-        n_actors, n_ws = st["window_actors"], st["n_workspaces"]
-        hook.press("Control_L", "Shift_L", "Alt_L", "Up")
-        settle(2.0)
-        st1 = hook.state()
-        check("no service and no command to start it or the viewer: Ctrl+Shift+Alt+Up does nothing visible (same workspace, no new window or workspace, no slide, no notification)",
-              st1["active"] == s0 and st1["window_actors"] == n_actors and st1["n_workspaces"] == n_ws and not st1["sliding"] and
-              st1["slide_samples"] == [] and st1["notifications"] == st["notifications"] and st1["wg"] == [0, 0, 0] and shell.poll() is None,
-              json.dumps({k: st1[k] for k in ("active", "window_actors", "n_workspaces", "sliding", "notifications", "wg")}))
-        log = open(logf, errors="replace").read()
-        check("... and the reason is only in the shell log", "could not be started" in log and "no agent-workspaces command found" in log)
-        check("no JS error from the extension in shell log", "JS ERROR" not in log or "agent-workspaces" not in
-              "\n".join(l for l in log.splitlines() if "JS ERROR" in l))
+        # ---- no service and no way to start one
+        before = r.st()
+        r.ctrl_alt("Up")
+        st = r.st()
+        check("no service: Ctrl+Alt+Up still goes up to the empty agent desktop; no new window, desktop or notification",
+              st["agent_active"] and st["row"] == [None] and st["window_actors"] == before["window_actors"] and
+              st["n_workspaces"] == before["n_workspaces"] and st["notifications"] == before["notifications"] and
+              st["wg"] == [0, 0, 0], json.dumps({x: st[x] for x in ("row", "n_workspaces", "notifications", "wg")}))
+        r.ctrl_alt("Down")
+        Session.wait(lambda: "could not be started" in open(s.log, errors="replace").read(), 15, 0.3)
+        log = open(s.log, errors="replace").read()
+        check("... why the service is not there is in the shell log only", "could not be started" in log and
+              "no agent-workspaces command found" in log)
 
-        # ---- 2) with daemon: viewer is requested and opened on the agent workspace
-        daemon = FakeDaemon()
-        daemon.start()
-        hook.press("Control_L", "Shift_L", "Alt_L", "Up")
-        stv = wait_for(lambda: (lambda s: s if any(w["app_id"] == "dev.agentworkspaces.Viewer" for w in s["windows"]) and s["active"] == s["agent"] and not s["sliding"] else None)(hook.state()), 20, 0.5)
-        check("daemon asked: workspace.list + workspace.enter", daemon.calls[:2] == ["workspace.list", "workspace.enter"],
-              str(daemon.calls))
-        check("stand-in viewer window appeared on the agent workspace", stv is not None and any(
-            w["app_id"] == "dev.agentworkspaces.Viewer" and w["ws"] == stv["agent"] == stv["active"] for w in stv["windows"]),
-            json.dumps(stv["windows"]) if stv else "")
-        if not (stv is not None and any(w["app_id"] == "dev.agentworkspaces.Viewer" and w["ws"] == stv["agent"] == stv["active"] for w in stv["windows"])):
-            print("--- extension log:\n" + "\n".join(l for l in open(logf, errors="replace").read().splitlines() if "agent-workspaces" in l)[-2500:])
-            print("--- state:", json.dumps(hook.state()))
-        settle(0.8)
-        try:
-            hook.call("ClearNotifications")
-            settle(1)
-            hook.call("Screenshot", (f"{BASE}/enter.png",), "(s)", reply="(s)")
-            settle(1)
-        except GLib.Error as e:
-            print("screenshot hook:", e)
-        agent_idx = hook.state()["agent"]
-        origin_idx = hook.state()["origin"]
-        check("origin workspace recorded", origin_idx == s0, f"origin={origin_idx}")
-        hook.press("Control_L", "Shift_L", "Alt_L", "Up")
-        settle(0.8)
-        check("Ctrl+Shift+Alt+Up while already on the agent desktop is a no-op", hook.state()["active"] == agent_idx)
-        hook.press("Control_L", "Shift_L", "Alt_L", "Down")
-        settle(1.2)
-        check("return keeps the viewer window on the agent workspace",
-              hook.state()["active"] == s0 and any(w["app_id"] == "dev.agentworkspaces.Viewer" and w["ws"] == agent_idx
-                                                   for w in hook.state()["windows"]))
-        daemon.calls.clear()
-        hook.press("Control_L", "Shift_L", "Alt_L", "Up")
-        settle(1.2)
-        s3 = hook.state()
-        check("re-enter reuses the existing viewer workspace without a second viewer",
-              s3["active"] == agent_idx and "workspace.enter" not in daemon.calls and
-              sum(1 for w in s3["windows"] if w["app_id"] == "dev.agentworkspaces.Viewer") == 1, str(daemon.calls))
-        hook.press("Control_L", "Shift_L", "Alt_L", "Down")
-        settle(1.0)
+        # ---- with the service
+        svc = FakeService(s)
+        r.ctrl_alt("Up")
+        Session.wait(lambda: r.st()["row"] == ["dflt"], 10, 0.2)
+        st = r.st()
+        check("up: the service is asked for its list, then for the default desktop, then its list again; never workspace.enter",
+              svc.calls == ["workspace.list", "workspace.ensure_default", "workspace.list"], str(svc.calls))
+        check("the row holds the running native workspaces only", st["row"] == ["dflt"] and st["active_agent"] == "dflt",
+              json.dumps(st["row"]))
+        r.shot("up")
+        r.ctrl_alt("Up")
+        check("Ctrl+Alt+Up up there does nothing", r.where() == ("agent", "dflt"), str(r.where()))
+        r.ctrl_alt("Down")
+        check("Ctrl+Alt+Down comes back to the desktop you came from", r.where() == ("desktop", 0), str(r.where()))
+        svc.calls.clear()
+        r.ctrl_alt("Up")
+        time.sleep(0.5)
+        check("up again: only the list is asked for", svc.calls == ["workspace.list"] and r.where() == ("agent", "dflt"),
+              str(svc.calls))
+        r.ctrl_alt("Down")
+        info = s.api("Info")
+        check("Info reports row_version 2 and the row", info["row_version"] == 2 and info["row"] == ["dflt"] and
+              info["active_agent"] is None, json.dumps({x: info[x] for x in ("row_version", "row", "active_agent")}))
 
-        # ---- 3) horizontal navigation untouched
-        hook.press("Control_L", "Alt_L", "Right")
-        settle(1.0)
-        r1 = hook.state()["active"]
-        hook.press("Control_L", "Alt_L", "Left")
-        settle(1.0)
-        l1 = hook.state()["active"]
-        check("Ctrl+Alt+Right/Left walk the personal workspaces only: Right skips the agent desktop above and reaches the trailing empty workspace",
-              r1 == s0 + 2 and l1 == s0, f"right->{r1} left->{l1} (agent desktop is workspace {agent_idx})")
-        hook.press("Control_L", "Shift_L", "Alt_L", "Down")
-        settle(0.6)
-        check("Ctrl+Shift+Alt+Down on a personal workspace is passed through (no-op in horizontal layout)", hook.state()["active"] == s0)
+        # ---- your desktops
+        r.ctrl_alt("Right")
+        a = r.active()
+        r.ctrl_alt("Right")
+        b = r.active()
+        r.ctrl_alt("Left")
+        check("Ctrl+Alt+Left/Right walk your desktops only", (a, b, r.active()) == (1, 1, 0) and not r.st()["agent_active"],
+              str((a, b, r.active())))
 
-        # ---- 4) disable restores bindings; enable takes over again
-        before_disable = hook.state()
-        try:
-            hook.ext_call("DisableExtension", UUID)
-            settle(1.5)
-            kd = parse_strv(read_key("org/gnome/desktop/wm/keybindings", "move-to-workspace-down"))
-            ku = parse_strv(read_key("org/gnome/desktop/wm/keybindings", "move-to-workspace-up"))
-            check("disable() restores GNOME bindings exactly (private keyfile)",
-                  kd == original["move-to-workspace-down"] and ku == original["move-to-workspace-up"], f"up={ku} down={kd}")
-            check("backup cleared after restore", read_key("org/gnome/shell/extensions/agent-workspaces", "backup") in (None, "''", ""),
-                  str(read_key("org/gnome/shell/extensions/agent-workspaces", "backup")))
-            hook.ext_call("EnableExtension", UUID)
-            settle(2)
-            st4 = wait_for(lambda: hook.state(), 10, 0.5)
-            check("re-enable takes over again", st4 and st4["keys"]["move-to-workspace-down"] == [])
-        except GLib.Error as e:
-            check("disable/enable via org.gnome.Shell.Extensions D-Bus", False, str(e))
+        # ---- the public D-Bus methods
+        s.api("Enter")
+        time.sleep(0.4)
+        r.settle()
+        up = r.where()
+        s.api("Return")
+        time.sleep(0.4)
+        r.settle()
+        check("Enter and Return on D-Bus do what the keys do", up == ("agent", "dflt") and r.where() == ("desktop", 0),
+              str((up, r.where())))
 
-        # ---- 5) crash while overridden -> stale backup repaired on next start, other bindings preserved
-        pid = shell.pid
-        os.kill(pid, signal.SIGKILL)
-        shell.wait(10)
-        settle(1)
-        stale_backup = read_key("org/gnome/shell/extensions/agent-workspaces", "backup")
-        stale_keys = parse_strv(read_key("org/gnome/desktop/wm/keybindings", "move-to-workspace-down"))
-        check("after SIGKILL the keyfile still shows the removed binding and a non-empty backup (the crash case)",
-              stale_keys == [] and stale_backup not in (None, "''", ""), f"keys={stale_keys}")
-        # user adds another accelerator meanwhile; a foreign key also uses Ctrl+Alt+Down
-        kf = GLib.KeyFile()
-        kf.load_from_file(KEYFILE, GLib.KeyFileFlags.NONE)
-        kf.set_value("org/gnome/desktop/wm/keybindings", "move-to-workspace-up", "['<Super>Up']")
-        kf.set_value("org/gnome/shell/keybindings", "show-screen-recording-ui", "['<Control><Shift><Alt>Down']")
-        kf.save_to_file(KEYFILE)
-        for f in os.listdir(RT):  # stale wayland socket of the killed shell
-            if f.startswith(DISPLAY_NAME):
-                os.unlink(f"{RT}/{f}")
-        if os.path.exists(f"{BUS}/session.sock"):
-            pass
-        shell, logf2 = start_shell()
-        st5 = wait_for(ready, 40, 0.5)
-        check("shell restarts with stale backup", st5 is not None)
-        settle(1.5)
-        log2 = open(logf2, errors="replace").read()
-        check("extension reports restoring the stale backup on start", "restored GNOME keybindings (stale backup" in log2)
-        st5 = hook.state()
-        check("conflict with a foreign GNOME key is reported, not modified",
-              any("show-screen-recording-ui" in c for c in st5["conflicts"]) and
-              parse_strv(read_key("org/gnome/shell/keybindings", "show-screen-recording-ui")) == ["<Control><Shift><Alt>Down"],
-              str(st5["conflicts"]))
-        check("binding the user added meanwhile is preserved by the merge (<Super>Up kept)",
-              "<Super>Up" in st5["keys"]["move-to-workspace-up"] or st5["keys"]["move-to-workspace-up"] == ["<Super>Up"],
-              str(st5["keys"]["move-to-workspace-up"]))
-        hook.ext_call("DisableExtension", UUID)
-        settle(1.5)
-        ku = set(parse_strv(read_key("org/gnome/desktop/wm/keybindings", "move-to-workspace-up")))
-        kd = parse_strv(read_key("org/gnome/desktop/wm/keybindings", "move-to-workspace-down"))
-        check("after crash + restart + disable, Ctrl+Shift+Alt+Up/Down are back and <Super>Up kept",
-              ku == {"<Control><Shift><Alt>Up", "<Super>Up"} and kd == original["move-to-workspace-down"], f"up={sorted(ku)} down={kd}")
-        return finish(keep, shell)
+        # ---- a vertical workspace layout: everything is GNOME's
+        s.eval(VERTICAL.format(-1, 1))
+        r.ctrl_alt("Down")
+        down = r.where()
+        r.ctrl_alt("Up")
+        check("vertical layout: Ctrl+Alt+Up/Down are GNOME's own and never lead into the agent row",
+              down == ("desktop", 1) and r.where() == ("desktop", 0), str((down, r.where())))
+        s.eval(VERTICAL.format(1, -1))
+
+        # ---- the lock screen
+        s.eval("Main.sessionMode.pushMode('unlock-dialog'); return 1")
+        time.sleep(1.5)
+        s.api("Enter")
+        time.sleep(0.8)
+        locked = r.st()["agent_active"]
+        svc.set_row("dflt", "two")
+        time.sleep(0.8)
+        s.eval("Main.sessionMode.popMode('unlock-dialog'); return 1")
+        time.sleep(1.5)
+        check("locked: Enter does nothing, SetRow still works", locked is False and s.ext_state(UUID) == 1 and
+              r.st()["row"] == ["dflt", "two"], str((locked, r.st()["row"])))
+
+        # ---- disabled
+        r.goto(0)
+        keys = r.keys()
+        s.ext_call("DisableExtension", UUID)
+        time.sleep(1.5)
+        r.ctrl_alt("Right")
+        a = r.active()
+        r.ctrl_alt("Left")
+        b = r.active()
+        r.overview(True)
+        r.ctrl_alt("Right")
+        c = (r.active(), s.eval("return Main.overview.visible"))
+        r.ctrl_alt("Left")
+        d = (r.active(), s.eval("return Main.overview.visible"))
+        r.overview(False)
+        check("disabled: GNOME's own handlers are back, on the desktop and in the overview",
+              (a, b) == (1, 0) and c == (1, True) and d == (0, True), str((a, b, c, d)))
+        check("disabling writes no GNOME key", {x: s.settings_get(WM, x) for x in keys} == keys)
+        svc.calls.clear()
+        s.ext_call("EnableExtension", UUID)
+        time.sleep(2.0)
+        r.ctrl_alt("Up")
+        check("enabled again: the service is asked for its list, and Ctrl+Alt+Up enters the row",
+              svc.calls[:1] == ["workspace.list"] and r.where() == ("agent", "dflt") and r.st()["row"] == ["dflt", "two"],
+              str((svc.calls, r.where(), r.st()["row"])))
+        r.ctrl_alt("Down")
+
+        errs = s.shell_errors()
+        check("no JS errors or workspace criticals in the shell log", not errs, errs[0] if errs else "")
     finally:
-        if daemon:
-            daemon.close()
-        cleanup()
+        s.stop()
+    bad = [n for n, ok in RESULTS if not ok]
+    print(f"\n{len(RESULTS) - len(bad)}/{len(RESULTS)} passed")
+    for n in bad:
+        print("  FAILED:", n)
+    return 1 if bad else 0
 
 
-def finish(keep, shell=None):
-    return 0
-
-
-def cleanup():
-    # stop in reverse start order, by exact handle
-    for name, p in reversed(PROCS):
-        pid = p.pid
-        stop(p, name)
-        print(f"cleanup: stopped {name} pid={pid} exit={p.returncode}")
-    # verify nothing is left that carries our private runtime dir
-    left = []
-    for d in os.listdir("/proc"):
-        if d.isdigit():
-            try:
-                env = open(f"/proc/{d}/environ", "rb").read().split(b"\0")
-                if f"XDG_RUNTIME_DIR={RT}".encode() in env:
-                    left.append((int(d), open(f"/proc/{d}/comm").read().strip()))
-            except OSError:
-                pass
-    print("cleanup: leftover processes carrying the private runtime dir:", left or "none")
-    for pid, comm in left:  # exact PIDs verified through the private env marker
-        try:
-            os.kill(pid, signal.SIGTERM)
-            print(f"cleanup: SIGTERM leftover {comm} pid={pid}")
-        except OSError:
-            pass
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except BaseException:
-        import traceback
-        traceback.print_exc()
-        RESULTS.append(("test script completed without exception", False))
-    finally:
-        failed = [n for n, ok in RESULTS if not ok]
-        print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed" + (f"; FAILED: {failed}" if failed else ""))
-        if "--keep" not in sys.argv:
-            shutil.rmtree(BASE, ignore_errors=True)
-        sys.exit(1 if failed else 0)
+sys.exit(main())

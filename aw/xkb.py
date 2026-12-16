@@ -44,6 +44,8 @@ def _load():
     lib.xkb_keymap_mod_get_index.argtypes = [c_void_p, c_char_p]
     lib.xkb_keymap_unref.argtypes = [c_void_p]
     lib.xkb_context_unref.argtypes = [c_void_p]
+    lib.xkb_keymap_new_from_string.restype = c_void_p
+    lib.xkb_keymap_new_from_string.argtypes = [c_void_p, c_char_p, c_int, c_int]
     _lib = lib
     return lib
 
@@ -57,15 +59,22 @@ class _RuleNames(ctypes.Structure):
 class Keymap:
     """A compiled keymap for a fixed layout, independent of any user/host configuration."""
 
-    def __init__(self, layout: str = "us", variant: str = "", model: str = "pc105"):
+    def __init__(self, layout: str = "us", variant: str = "", model: str = "pc105", text: Optional[bytes] = None):
+        """A keymap compiled from RMLVO names, or (text=...) from the keymap string a compositor sent
+        (wl_keyboard.keymap, format xkb_v1), so characters map to the keycodes THAT keymap uses."""
         lib = _load()
         self._lib = lib
         self._ctx = lib.xkb_context_new(0)
-        names = _RuleNames(b"evdev", model.encode(), layout.encode(),
-                           variant.encode() if variant else None, None)
-        self._km = lib.xkb_keymap_new_from_names(self._ctx, ctypes.byref(names), 0)
-        if not self._km:
-            raise RuntimeError(f"xkb: cannot compile layout {layout!r}")
+        if text is not None:
+            self._km = lib.xkb_keymap_new_from_string(self._ctx, text.rstrip(b"\0"), 1, 0)  # XKB_KEYMAP_FORMAT_TEXT_V1
+            if not self._km:
+                raise RuntimeError("xkb: cannot compile the compositor's keymap")
+        else:
+            names = _RuleNames(b"evdev", model.encode(), layout.encode(),
+                               variant.encode() if variant else None, None)
+            self._km = lib.xkb_keymap_new_from_names(self._ctx, ctypes.byref(names), 0)
+            if not self._km:
+                raise RuntimeError(f"xkb: cannot compile layout {layout!r}")
         ptr = lib.xkb_keymap_get_as_string(self._km, 1)
         self.text: bytes = ctypes.string_at(ptr) + b"\0"
         ctypes.CDLL(None).free(ctypes.c_void_p(ptr))

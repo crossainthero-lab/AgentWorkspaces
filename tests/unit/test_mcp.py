@@ -1,303 +1,557 @@
 """UNIT tests of the MCP server with a fake daemon client."""
 import json
 import os
+import queue
 import sys
+import tempfile
+import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from aw import mcp  # noqa: E402
+from aw import apps, mcp  # noqa: E402
 from aw.client import ApiError  # noqa: E402
 
 
-class FakeClient:
-    def __init__(self, workspaces):
-        self.workspaces = workspaces
-        self.calls = []
+def ws(name, **kw):
+    return {"name": name, "id": "w" + name, "state": "running", "display": {"width": 100,
+            "height": 50, "scale": 1.0}, "input_mode": "agent", "activity": {"window_count": 0}, **kw}
 
-    def call(self, method, **p):
+
+class FakeDaemon:
+    """Records every request. `on[method]` overrides the default reply: a value, an exception, or a function of
+    the parameters; a list is consumed one element per call."""
+
+    def __init__(self):
+        self.calls = []            # (method, params)
+        self.clients = []
+        self.on = {}
+
+    def client(self, **kw):
+        c = FakeClient(self, kw)
+        self.clients.append(c)
+        return c
+
+    def methods(self):
+        return [m for m, _ in self.calls]
+
+    def params(self, method):
+        return [p for m, p in self.calls if m == method]
+
+    def reply(self, method, p):
         self.calls.append((method, p))
+        if method in self.on:
+            r = self.on[method]
+            if isinstance(r, list):
+                r = r.pop(0) if r else None
+            if callable(r):
+                r = r(p)
+            if isinstance(r, BaseException):
+                raise r
+            if r is not None:
+                return r
         if method == "workspace.list":
-            lst = self.workspaces
-            if p.get("agent_kind"):
-                lst = [w for w in lst if w["agent"]["kind"] in (p["agent_kind"], "none")]
-            return {"workspaces": lst}
-        if method == "workspace.create":
-            if any(w["name"].lower() == p["name"].lower() for w in self.workspaces):
-                raise ApiError("E_EXISTS", "exists")
-            w = ws(p["name"], p["agent_kind"])
-            self.workspaces.append(w)
-            return w
-        if method == "workspace.get":
-            hit = [w for w in self.workspaces if w["name"].lower() == p["workspace"].lower()]
-            if not hit:
-                raise ApiError("E_NO_CREDENTIALS", "no credential found")   # no token file yet
-            return hit[0]
+            return {"workspaces": []}
+        if method in ("workspace.get", "workspace.start"):
+            return ws(p["workspace"])
+        if method == "workspace.acquire":
+            return ws(p.get("name", "claude-code-proj"), created=True, attached=False, also_yours=[], stopped=[])
         if method == "workspace.configure":
-            return ws(p["workspace"], "claude-code")
-        if method == "workspace.stop":
-            return {"ok": True}
-        if method == "workspace.start":
-            return [w for w in self.workspaces if w["name"] == p["workspace"]][0] | {"state": "running"}
+            return ws(p["workspace"])
+        if method == "workspace.rename":
+            return ws(p["name"])
         if method == "window.list":
             return {"windows": []}
         if method == "workspace.launch":
             return {"app": 1, "pid": 42}
+        if method in ("exec.run", "exec.status"):
+            return {"job": 1, "running": method == "exec.status", "exit_code": None if method == "exec.status" else 0,
+                    "output": "", "truncated": False}
         if method == "screen.screenshot":
-            if self.workspaces and not any(w["name"] == p["workspace"] for w in self.workspaces):
-                raise ApiError("E_NO_CREDENTIALS", "no credential found")   # destroyed: its credential went with it
             return {"base64": "AAAA", "width": 10, "height": 5, "capture_ms": 1.0, "workspace": p["workspace"]}
         if method.startswith("input."):
-            if p.get("_paused"):
-                raise ApiError("E_PAUSED", "manual takeover")
             return {"ok": True, "pointer": {"x": p.get("x"), "y": p.get("y")}}
-        return {}
+        return {"ok": True}
 
 
-def ws(name, kind):
-    return {"name": name, "id": "w" + name, "state": "running", "agent": {"kind": kind, "label": kind},
-            "display": {"width": 100, "height": 50}, "input_mode": "agent", "activity": {"window_count": 0}}
+class FakeClient:
+    def __init__(self, daemon, kw):
+        self.daemon, self.kw, self.closed = daemon, kw, False
+
+    def connect(self):
+        return self
+
+    def close(self):
+        self.closed = True
+
+    def call(self, method, **p):
+        return self.daemon.reply(method, p)
 
 
-def server(workspaces, kind="claude-code", default=None, auto=False):
-    os.environ["AW_AGENT_KIND"] = kind
-    os.environ.pop("AW_WORKSPACE", None)
-    s = mcp.Server.__new__(mcp.Server)
-    s.kind, s.default_ws, s.client = kind, default, FakeClient(workspaces)
-    s.project, s.auto, s.shots_dir, s._ws_cache, s._shot_n = "proj", auto, None, None, 0
-    s._prov = s.client            # the fake daemon answers both the agent and the provisioning credential
-    return s
+def server(pinned=None, **env):
+    env = {"AW_AGENT_KIND": "claude-code", "AW_PROJECT": "proj", **env}
+    with mock.patch.dict(os.environ, env):
+        for k in ("AW_WORKSPACE", "AW_SESSION"):
+            if k not in env:
+                os.environ.pop(k, None)
+        s = mcp.Server(pinned)
+    d = FakeDaemon()
+    s.client_class = d.client
+    return s, d
 
 
-class McpTests(unittest.TestCase):
-    def rpc(self, s, method, params=None, mid=1):
-        return s.handle({"jsonrpc": "2.0", "id": mid, "method": method, "params": params or {}})
+def rpc(s, method, params=None, mid=1):
+    return s.handle({"jsonrpc": "2.0", "id": mid, "method": method, "params": params or {}})
 
-    def test_initialize_states_assigned_workspace_rule(self):
-        r = self.rpc(server([]), "initialize", {"protocolVersion": "2025-06-18"})["result"]
+
+def tool(s, tool_name, /, **args):
+    return rpc(s, "tools/call", {"name": tool_name, "arguments": args})["result"]
+
+
+def text(result):
+    return "\n".join(c["text"] for c in result["content"] if c["type"] == "text")
+
+
+class Protocol(unittest.TestCase):
+    def test_initialize_states_the_rules(self):
+        r = rpc(server()[0], "initialize", {"protocolVersion": "2025-06-18"})["result"]
         self.assertEqual(r["protocolVersion"], "2025-06-18")
-        self.assertIn("never the user's personal desktop", r["instructions"])
-        self.assertIn("assigned", r["instructions"])
+        for needle in ("REAL computer", "ensure_workspace", "'workspace' on every call", "E_PAUSED", "xdotool",
+                       "No approval"):
+            self.assertIn(needle, r["instructions"])
+        self.assertLess(len(r["instructions"]), 2048)
 
-    def test_tool_list_is_complete(self):
-        names = {t["name"] for t in self.rpc(server([]), "tools/list")["result"]["tools"]}
-        for n in ("screenshot", "list_windows", "launch_app", "mouse_move", "mouse_click", "mouse_drag",
-                  "keyboard_type", "keyboard_key", "scroll", "window_action", "display_info", "workspace_status",
-                  "list_workspaces"):
-            self.assertIn(n, names)
+    def test_skill_file_carries_the_same_text(self):
+        from aw import integrations
+        self.assertIn(mcp.INSTRUCTIONS, integrations.SKILL_MD)
 
-    def test_notifications_get_no_response(self):
-        self.assertIsNone(server([]).handle({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+    def test_tool_list(self):
+        tools = {t["name"]: t for t in rpc(server()[0], "tools/list")["result"]["tools"]}
+        for n in ("list_workspaces", "ensure_workspace", "workspace_status", "workspace_control", "screenshot",
+                  "launch_app", "mouse_click", "keyboard_type", "terminal_exec", "job_status", "job_kill",
+                  "file_write", "file_read", "window_move", "wait"):
+            self.assertIn(n, tools)
+        for n in ("request_permission", "request_human_input", "request_browser_profile", "list_browsers",
+                  "launch_browser"):
+            self.assertNotIn(n, tools)
+        for n, t in tools.items():
+            if n not in ("list_workspaces", "ensure_workspace", "wait"):
+                self.assertIn("workspace", t["inputSchema"]["required"], n)
+        self.assertEqual(tools["workspace_control"]["inputSchema"]["properties"]["action"]["enum"],
+                         ["start", "stop", "restart", "rename", "delete"])
 
-    def test_resolves_the_single_assigned_workspace(self):
-        s = server([ws("mine", "claude-code"), ws("theirs", "codex")])
-        r = self.rpc(s, "tools/call", {"name": "screenshot", "arguments": {}})["result"]
-        self.assertFalse(r["isError"])
-        self.assertEqual(r["content"][0]["type"], "image")
-        self.assertEqual(s.client.calls[-1][1]["workspace"], "mine")
-        self.assertEqual(s.client.calls[-1][1]["agent_kind"], "claude-code")
+    def test_pinned_workspace_makes_the_argument_optional(self):
+        s, _ = server("mine")
+        for t in rpc(s, "tools/list")["result"]["tools"]:
+            self.assertNotIn("workspace", t["inputSchema"]["required"], t["name"])
+        # the shared definitions are not changed by it
+        self.assertIn("workspace", next(t for t in mcp.TOOLS if t["name"] == "screenshot")["inputSchema"]["required"])
 
-    def test_ambiguous_without_assignment_is_an_error_not_a_guess(self):
-        s = server([ws("a", "claude-code"), ws("b", "claude-code")])
-        r = self.rpc(s, "tools/call", {"name": "screenshot", "arguments": {}})["result"]
+    def test_notifications_and_unknown_methods(self):
+        s, _ = server()
+        self.assertIsNone(s.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        self.assertEqual(rpc(s, "bogus")["error"]["code"], -32601)
+
+    def test_missing_workspace(self):
+        s, d = server()
+        r = tool(s, "screenshot")
         self.assertTrue(r["isError"])
-        self.assertIn("E_AMBIGUOUS", r["content"][0]["text"])
-        self.assertFalse([c for c in s.client.calls if c[0] == "screen.screenshot"])
-
-    def test_no_workspaces_tells_the_agent_what_to_ask(self):
-        r = self.rpc(server([]), "tools/call", {"name": "list_workspaces", "arguments": {}})["result"]
-        self.assertIn("Ask the user", r["content"][0]["text"])
-
-    def test_api_error_is_reported_as_tool_error(self):
-        s = server([ws("mine", "claude-code")], default="mine")
-        s.client.call = lambda m, **p: (_ for _ in ()).throw(ApiError("E_PAUSED", "manual takeover"))
-        r = self.rpc(s, "tools/call", {"name": "mouse_click", "arguments": {"x": 1, "y": 2}})["result"]
-        self.assertTrue(r["isError"])
-        self.assertIn("E_PAUSED", r["content"][0]["text"])
-
-    def test_launch_app_string_is_split_without_shell(self):
-        s = server([ws("mine", "claude-code")], default="mine")
-        s._wait_first_window = lambda *a, **k: None
-        self.rpc(s, "tools/call", {"name": "launch_app", "arguments": {"command": "gnome-calculator --x; rm -rf /"}})
-        argv = [c for c in s.client.calls if c[0] == "workspace.launch"][0][1]["argv"]
-        self.assertEqual(argv, ["gnome-calculator", "--x;", "rm", "-rf", "/"])  # plain argv, no shell
+        self.assertTrue(text(r).startswith("E_WORKSPACE_REQUIRED: call ensure_workspace first"), text(r))
+        self.assertEqual(d.calls, [])
 
     def test_bad_arguments(self):
-        s = server([ws("mine", "claude-code")], default="mine")
-        r = self.rpc(s, "tools/call", {"name": "mouse_move", "arguments": {}})["result"]
+        s, d = server()
+        self.assertIn("E_BAD_ARGS", text(tool(s, "mouse_move", workspace="a")))
+        self.assertIn("E_BAD_ARGS", text(tool(s, "workspace_control", workspace="a", action="destroy")))
+        self.assertIn("E_BAD_ARGS", text(tool(s, "job_status", workspace="a", job=1, wait="soon")))
+        self.assertIn("E_UNKNOWN_TOOL", text(tool(s, "request_permission", kind="x")))
+        self.assertEqual(d.calls, [])
+
+    def test_paused_has_a_hint(self):
+        s, d = server()
+        d.on["input.click"] = ApiError("E_PAUSED", "manual takeover")
+        r = tool(s, "mouse_click", workspace="a", x=1, y=2)
         self.assertTrue(r["isError"])
+        self.assertIn("E_PAUSED", text(r))
+        self.assertIn("Stop sending input", text(r))
 
-    # ---- automatic workspace
-    def test_auto_name_is_valid_stable_and_bounded(self):
-        import re
-        rx = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.\-]{0,39}$")
-        self.assertEqual(mcp.auto_name("codex", "my app"), "codex-my-app")
-        for proj in ("x" * 100, "../../etc", "Ünïcode ✓", "", "a b"):
-            n = mcp.auto_name("claude-code", proj)
-            self.assertTrue(rx.match(n), n)
-            self.assertEqual(n, mcp.auto_name("claude-code", proj))
-        self.assertNotEqual(mcp.auto_name("claude-code", "x" * 60), mcp.auto_name("claude-code", "x" * 61))
 
-    def test_first_graphical_call_creates_the_agents_workspace(self):
-        s = server([], auto=True)
-        r = self.rpc(s, "tools/call", {"name": "screenshot", "arguments": {}})["result"]
+class Identity(unittest.TestCase):
+    def test_a_client_per_call_carries_the_identity(self):
+        s, d = server()
+        tool(s, "screenshot", workspace="a")
+        tool(s, "screenshot", workspace="a")
+        self.assertEqual(len(d.clients), 2)
+        for c in d.clients:
+            self.assertEqual(c.kw["timeout"], 180)
+            self.assertEqual(c.kw["identity"]["kind"], "claude-code")
+            self.assertTrue(c.closed)
+
+    def test_timeout_follows_the_wait(self):
+        s, d = server()
+        tool(s, "terminal_exec", workspace="a", command="x", timeout=600)
+        tool(s, "job_status", workspace="a", job=1, wait=400)
+        tool(s, "terminal_exec", workspace="a", command="x", timeout=600, background=True)
+        self.assertEqual([c.kw["timeout"] for c in d.clients], [630, 430, 180])
+
+    def test_session_sources(self):
+        s, _ = server()
+        self.assertEqual(s.identity({"sessionId": "session-A", "threadId": "thread-B"})["session"], "session-A")
+        self.assertEqual(s.identity({"threadId": "thread-B"})["session"], "thread-B")
+        own = s.identity()["session"]
+        self.assertEqual(s.identity({})["session"], own)
+        self.assertNotEqual(own, server()[0].identity()["session"])
+        self.assertEqual(server(AW_SESSION="from-the-env")[0].identity({"sessionId": "session-A"})["session"],
+                         "from-the-env")
+
+    def test_ids_are_made_valid_and_stay_distinct(self):
+        s, _ = server()
+        out = [s.identity({"sessionId": raw})["session"] for raw in ("a", "b", "x y/z", "x y?z", "é" * 300, "q" * 200)]
+        for v in out:
+            self.assertTrue(mcp.SESSION_RE.fullmatch(v), v)
+        self.assertEqual(len(set(out)), len(out))
+
+    def test_kind_and_project(self):
+        self.assertEqual(server()[0].identity()["kind"], "claude-code")
+        self.assertEqual(server(AW_AGENT_KIND="something")[0].identity()["kind"], "other")
+        self.assertEqual(server(AW_PROJECT="My Project")[0].identity()["project"], "My Project")
+
+    def test_same_directory_name_is_not_the_same_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            seen = []
+            old = os.getcwd()
+            try:
+                for parent in ("one", "two", "one"):
+                    d = os.path.join(tmp, parent, "app")
+                    os.makedirs(d, exist_ok=True)
+                    os.chdir(d)
+                    with mock.patch.dict(os.environ):
+                        os.environ.pop("AW_PROJECT", None)
+                        seen.append(mcp.default_project())
+            finally:
+                os.chdir(old)
+        self.assertRegex(seen[0], r"^app#[0-9a-f]{8}$")
+        self.assertNotEqual(seen[0], seen[1])
+        self.assertEqual(seen[0], seen[2])
+
+
+class Serving(unittest.TestCase):
+    """mcp.run over real pipes."""
+
+    def start(self, s):
+        rfd, wfd = os.pipe()
+        self.stdin = os.fdopen(wfd, "w")
+        replies = self.replies = queue.Queue()
+
+        class Out:
+            def write(self, data):
+                replies.put(json.loads(data))
+
+            def flush(self):
+                pass
+
+        reader = os.fdopen(rfd)
+        self.addCleanup(reader.close)
+        self.thread = threading.Thread(target=mcp.run, kwargs={"server": s, "stdin": reader, "stdout": Out()},
+                                       daemon=True)
+        self.thread.start()
+        self.addCleanup(self.stop)
+
+    def stop(self):
+        if not self.stdin.closed:
+            self.stdin.close()
+        self.thread.join(15)
+        self.assertFalse(self.thread.is_alive())
+
+    def send(self, mid, method, params=None):
+        self.stdin.write(json.dumps({"jsonrpc": "2.0", "id": mid, "method": method, "params": params or {}}) + "\n")
+        self.stdin.flush()
+
+    def call(self, mid, name, args, session=None):
+        self.send(mid, "tools/call", {"name": name, "arguments": args,
+                                      **({"_meta": {"sessionId": session}} if session else {})})
+
+    def reply(self):
+        return self.replies.get(timeout=10)
+
+    def test_a_slow_call_does_not_block_ping(self):
+        s, d = server()
+        release = threading.Event()
+        d.on["screen.screenshot"] = lambda p: release.wait(10) and None
+        self.start(s)
+        self.call(1, "screenshot", {"workspace": "a"})
+        self.send(2, "ping")
+        self.send(3, "tools/list")
+        self.assertEqual([self.reply()["id"], self.reply()["id"]], [2, 3])
+        release.set()
+        self.assertEqual(self.reply()["id"], 1)
+
+    def test_interleaved_calls_keep_their_own_identity(self):
+        s, d = server()
+        both = threading.Barrier(2, timeout=10)
+        seen = {}
+
+        def shot(p):
+            both.wait()                          # both calls are inside the daemon at the same time
+
+        d.on["screen.screenshot"] = shot
+        factory = d.client
+
+        def client(**kw):
+            c = factory(**kw)
+            real = c.call
+
+            def call(method, **p):
+                seen.setdefault(p["workspace"], set()).add(kw["identity"]["session"])
+                return real(method, **p)
+            c.call = call
+            return c
+
+        s.client_class = client
+        self.start(s)
+        self.call(1, "screenshot", {"workspace": "a"}, session="session-A")
+        self.call(2, "screenshot", {"workspace": "b"}, session="session-B")
+        for _ in range(2):
+            self.assertFalse(self.reply()["result"]["isError"])
+        self.assertEqual(seen, {"a": {"session-A"}, "b": {"session-B"}})
+
+    def test_an_unexpected_exception_still_gets_a_reply(self):
+        s, d = server()
+        d.on["screen.screenshot"] = OSError("boom")
+        d.on["window.list"] = [RuntimeError("odd")]
+        self.start(s)
+        self.call(1, "screenshot", {"workspace": "a"})
+        r = self.reply()
+        self.assertEqual((r["id"], r["result"]["isError"]), (1, True))
+        self.assertTrue(text(r["result"]).startswith("E_INTERNAL: OSError: boom"), r)
+        self.call(2, "list_windows", {"workspace": "a"})
+        self.assertIn("E_INTERNAL: RuntimeError", text(self.reply()["result"]))
+
+    def test_end_of_input_lets_running_calls_answer(self):
+        s, d = server()
+        release = threading.Event()
+        d.on["screen.screenshot"] = lambda p: release.wait(10) and None
+        self.start(s)
+        self.call(1, "screenshot", {"workspace": "a"})
+        self.stdin.write("not json\n[1]\n")
+        self.stdin.close()
+        threading.Timer(0.2, release.set).start()
+        self.assertEqual(self.reply()["id"], 1)
+
+
+class Workspaces(unittest.TestCase):
+    def test_ensure_workspace_lists_other_and_stopped_ones(self):
+        s, d = server()
+        d.on["workspace.acquire"] = ws("claude-code-proj-3", created=False, attached=True,
+                                       also_yours=["claude-code-proj", "build"], stopped=["old-one"])
+        r = tool(s, "ensure_workspace", width=900, height=600)
         self.assertFalse(r["isError"], r)
-        created = [c for c in s.client.calls if c[0] == "workspace.create"]
-        self.assertEqual(len(created), 1)
-        self.assertEqual(created[0][1]["name"], "claude-code-proj")
-        self.assertEqual(created[0][1]["agent_kind"], "claude-code")
-        self.rpc(s, "tools/call", {"name": "screenshot", "arguments": {}})
-        self.assertEqual(len([c for c in s.client.calls if c[0] == "workspace.create"]), 1)  # reused
+        self.assertTrue(text(r).startswith("workspace 'claude-code-proj-3' attached"), text(r))
+        self.assertIn("Other workspaces of this session: claude-code-proj, build.", text(r))
+        self.assertIn("use or delete only ones you created yourself", text(r))
+        self.assertNotIn("delete the ones you no longer need", text(r))
+        self.assertIn("old-one", text(r))
+        self.assertEqual(d.calls, [("workspace.acquire", {"width": 900, "height": 600})])
 
-    def test_a_workspace_the_user_assigned_to_this_agent_is_used_instead_of_creating_one(self):
-        s = server([ws("research", "claude-code")], auto=True)
-        self.rpc(s, "tools/call", {"name": "screenshot", "arguments": {}})
-        self.assertFalse([c for c in s.client.calls if c[0] == "workspace.create"])
-        self.assertEqual(s.client.calls[-1][1]["workspace"], "research")
+    def test_ensure_workspace_name_and_created(self):
+        s, d = server()
+        r = tool(s, "ensure_workspace", name="research")
+        self.assertTrue(text(r).startswith("workspace 'research' created"), text(r))
+        self.assertNotIn("Other workspaces", text(r))
+        self.assertEqual(d.calls, [("workspace.acquire", {"name": "research"})])
 
-    def test_two_user_workspaces_do_not_hijack_the_automatic_one(self):
-        s = server([ws("a", "claude-code"), ws("b", "claude-code")], auto=True)
-        self.rpc(s, "tools/call", {"name": "screenshot", "arguments": {}})
-        self.assertEqual([c for c in s.client.calls if c[0] == "workspace.create"][0][1]["name"], "claude-code-proj")
+    def test_ensure_workspace_without_a_name_acquires_the_pinned_one(self):
+        s, d = server("pin")
+        tool(s, "ensure_workspace")
+        self.assertEqual(d.calls, [("workspace.acquire", {"name": "pin", "exclusive": True})])
 
-    def test_existing_workspace_is_attached_not_duplicated(self):
-        s = server([ws("claude-code-proj", "claude-code"), ws("other", "claude-code")], auto=True)
-        self.rpc(s, "tools/call", {"name": "screenshot", "arguments": {}})
-        self.assertFalse([c for c in s.client.calls if c[0] == "workspace.create"])
-        self.assertEqual(s.client.calls[-1][1]["workspace"], "claude-code-proj")
+    def test_list_workspaces(self):
+        s, d = server()
+        d.on["workspace.list"] = {"workspaces": [ws("mine"), ws("left-over", state="stopped", attachable=True)]}
+        out = text(tool(s, "list_workspaces"))
+        self.assertIn("- mine: running, 100x50, input=agent, windows=0 (yours)", out)
+        self.assertIn("left-over: stopped", out)
+        self.assertIn("takes it over", out)
+        d.on["workspace.list"] = {"workspaces": []}
+        self.assertIn("ensure_workspace", text(tool(s, "list_workspaces")))
 
-    def test_workspace_destroyed_meanwhile_is_created_again(self):
-        s = server([ws("claude-code-proj", "claude-code")], auto=True)
-        self.rpc(s, "tools/call", {"name": "screenshot", "arguments": {}})
-        s.client.workspaces.clear()
-        s.client.workspaces.append(ws("unrelated", "codex"))      # the old one is gone
-        r = self.rpc(s, "tools/call", {"name": "screenshot", "arguments": {}})["result"]
-        self.assertFalse(r.get("isError"), r)
-        self.assertEqual([c for c in s.client.calls if c[0] == "workspace.create"][-1][1]["name"], "claude-code-proj")
-
-    def test_stopped_workspace_is_started(self):
-        w = ws("codex-proj", "codex")
-        w["state"] = "stopped"
-        s = server([w], kind="codex", auto=True)
-        self.rpc(s, "tools/call", {"name": "screenshot", "arguments": {}})
-        self.assertIn("workspace.start", [c[0] for c in s.client.calls])
-
-    def test_name_owned_by_another_agent_is_reported(self):
-        s = server([ws("claude-code-proj", "codex")], auto=True)
-        r = self.rpc(s, "tools/call", {"name": "screenshot", "arguments": {}})["result"]
-        self.assertTrue(r["isError"])
-        self.assertIn("E_ASSIGNMENT", r["content"][0]["text"])
-
-    def test_auto_create_can_be_disabled(self):
-        s = server([], auto=False)
-        r = self.rpc(s, "tools/call", {"name": "screenshot", "arguments": {}})["result"]
-        self.assertTrue(r["isError"])
-        self.assertFalse([c for c in s.client.calls if c[0] == "workspace.create"])
-
-    def test_launch_by_role_uses_installed_app_and_returns_screenshot(self):
-        s = server([ws("mine", "claude-code")], default="mine")
-        import aw.apps as apps
-        apps.list_apps = lambda *a, **k: [{"id": "org.gnome.TextEditor", "name": "Text Editor",
-                                           "argv": ["gnome-text-editor"], "categories": ["TextEditor"],
-                                           "comment": "", "mime": []}]
-        s._wait_first_window = lambda *a, **k: None
-        r = self.rpc(s, "tools/call", {"name": "launch_app", "arguments": {"app": "text editor"}})["result"]
+    def test_pinned_workspace_is_acquired_once_and_the_call_retried(self):
+        s, d = server("pin")
+        d.on["screen.screenshot"] = [ApiError("E_NOT_OWNER", "not yours")]
+        r = tool(s, "screenshot")
         self.assertFalse(r["isError"], r)
-        self.assertEqual([c for c in s.client.calls if c[0] == "workspace.launch"][0][1]["argv"], ["gnome-text-editor"])
-        self.assertEqual(r["content"][0]["type"], "image")
+        self.assertEqual(d.methods(), ["screen.screenshot", "workspace.acquire", "screen.screenshot"])
+        self.assertEqual(d.params("workspace.acquire"), [{"name": "pin"}])
 
-    def test_window_and_browser_tools_call_the_daemon_methods(self):
-        s = server([ws("mine", "claude-code")], default="mine")
-        r = self.rpc(s, "tools/call", {"name": "window_move", "arguments": {"window": 1, "x": 1, "y": 2}})["result"]
-        self.assertFalse(r["isError"])
-        self.assertIn("window.move", [c[0] for c in s.client.calls])
-        names = {t["name"] for t in self.rpc(s, "tools/list")["result"]["tools"]}
-        for n in ("window_resize", "window_set_geometry", "list_browsers", "launch_browser", "request_browser_profile"):
-            self.assertIn(n, names)
+    def test_pinned_workspace_is_not_acquired_twice(self):
+        s, d = server("pin")
+        d.on["screen.screenshot"] = ApiError("E_NOT_OWNER", "not yours")
+        r = tool(s, "screenshot")
+        self.assertIn("E_NOT_OWNER", text(r))
+        self.assertEqual(d.methods().count("workspace.acquire"), 1)
 
-    def test_launch_browser_without_a_name_picks_a_launchable_browser(self):
-        s = server([ws("mine", "claude-code")], default="mine")
-        real = s.client.call
-        def call(m, **p):
-            if m == "browser.list":
-                return {"browsers": [{"id": "chromium", "launchable": False, "reason": "not-installed"},
-                                     {"id": "google-chrome", "launchable": True}]}
-            if m == "browser.launch":
-                s.client.calls.append((m, p))
-                return {"browser": p["browser"], "app": 1, "pid": 5, "profile": {"mode": "throwaway", "name": ""}}
-            return real(m, **p)
-        s.client.call = call
-        r = self.rpc(s, "tools/call", {"name": "launch_browser", "arguments": {"url": "https://example.org"}})["result"]
+    def test_other_workspaces_are_never_acquired_behind_the_agents_back(self):
+        for s, d in (server(), server("pin")):
+            d.on["screen.screenshot"] = ApiError("E_NOT_OWNER", "not yours")
+            self.assertIn("E_NOT_OWNER", text(tool(s, "screenshot", workspace="theirs")))
+            self.assertNotIn("workspace.acquire", d.methods())
+
+    def test_pinned_workspace_is_created_on_first_use_but_not_to_delete_it(self):
+        s, d = server("pin")
+        missing = ApiError("E_NOT_FOUND", "no workspace 'pin'")
+        d.on["screen.screenshot"] = [missing]
+        self.assertFalse(tool(s, "screenshot")["isError"])
+        self.assertIn("workspace.acquire", d.methods())
+        d.calls.clear()
+        d.on["workspace.destroy"] = missing
+        self.assertTrue(tool(s, "workspace_control", action="delete")["isError"])
+        self.assertEqual(d.methods(), ["workspace.destroy"])
+        d.calls.clear()                              # a missing JOB does not touch the workspace
+        d.on["exec.status"] = ApiError("E_NOT_FOUND", "no job 9")
+        self.assertTrue(tool(s, "job_status", job=9)["isError"])
+        self.assertEqual(d.methods(), ["exec.status"])
+
+    def test_stopped_workspace_is_started_once(self):
+        s, d = server()
+        d.on["input.type"] = [ApiError("E_NOT_RUNNING", "stopped")]
+        d.on["workspace.start"] = ws("a", stopped=["old-one"])
+        r = tool(s, "keyboard_type", workspace="a", text="hi")
         self.assertFalse(r["isError"], r)
-        self.assertEqual([c for c in s.client.calls if c[0] == "browser.launch"][0][1]["browser"], "google-chrome")
+        self.assertEqual(d.methods(), ["input.type", "workspace.start", "input.type"])
+        self.assertIn("old-one", text(r))
+        d.calls.clear()
+        d.on["input.type"] = ApiError("E_NOT_RUNNING", "stopped")
+        self.assertIn("E_NOT_RUNNING", text(tool(s, "keyboard_type", workspace="a", text="hi")))
+        self.assertEqual(d.methods().count("workspace.start"), 1)
 
-    def test_browser_role_goes_through_browser_launch_with_a_throwaway_profile(self):
-        s = server([ws("mine", "claude-code")], default="mine")
-        import aw.apps as apps
-        apps.list_apps = lambda *a, **k: [{"id": "google-chrome", "name": "Google Chrome",
-                                           "argv": ["/usr/bin/google-chrome-stable"], "categories": ["WebBrowser"],
-                                           "comment": "", "mime": []}]
-        s._wait_first_window = lambda *a, **k: None
-        real = s.client.call
-        def call(m, **p):
-            if m == "browser.launch":
-                s.client.calls.append((m, p))
-                return {"browser": "google-chrome", "app": 1, "pid": 5, "profile": {"mode": "throwaway", "name": ""}}
-            return real(m, **p)
-        s.client.call = call
-        r = self.rpc(s, "tools/call", {"name": "launch_app", "arguments": {"app": "browser", "args": ["https://example.org"]}})["result"]
-        self.assertFalse(r["isError"], r)
-        bl = [c for c in s.client.calls if c[0] == "browser.launch"][0][1]
-        self.assertEqual((bl["profile"], bl["url"], bl["browser"]), ("throwaway", "https://example.org", "google-chrome"))
-        self.assertFalse([c for c in s.client.calls if c[0] == "workspace.launch"])
+    def test_start_failure_is_reported(self):
+        s, d = server()
+        d.on["input.type"] = ApiError("E_NOT_RUNNING", "stopped")
+        d.on["workspace.start"] = ApiError("E_LIMIT", "too many")
+        self.assertIn("E_LIMIT", text(tool(s, "keyboard_type", workspace="a", text="x")))
+        d.on["workspace.start"] = ApiError("E_FORBIDDEN", "workspace credential")
+        self.assertIn("E_NOT_RUNNING", text(tool(s, "keyboard_type", workspace="a", text="x")))
+
+    def test_only_the_refused_request_is_repeated(self):
+        s, d = server()
+        d.on["screen.screenshot"] = [ApiError("E_NOT_RUNNING", "stopped")]
+        with mock.patch.object(s, "_wait_first_window"):
+            self.assertFalse(tool(s, "launch_app", workspace="a", command=["calc"])["isError"])
+        self.assertEqual(d.methods().count("workspace.launch"), 1)
+
+    def test_workspace_control(self):
+        s, d = server()
+        for action, methods in (("start", ["workspace.start"]), ("stop", ["workspace.stop"]),
+                                ("restart", ["workspace.stop", "workspace.start"]),
+                                ("delete", ["workspace.destroy"])):
+            d.calls.clear()
+            self.assertFalse(tool(s, "workspace_control", workspace="a", action=action)["isError"])
+            self.assertEqual(d.methods(), methods)
+        d.calls.clear()
+        self.assertIn("new_name", text(tool(s, "workspace_control", workspace="a", action="rename")))
+        tool(s, "workspace_control", workspace="a", action="rename", new_name="b")
+        self.assertEqual(d.calls, [("workspace.rename", {"workspace": "a", "name": "b"})])
+
+    def test_control_is_not_preceded_by_a_start(self):
+        s, d = server()
+        d.on["workspace.stop"] = ApiError("E_NOT_RUNNING", "stopped")
+        self.assertTrue(tool(s, "workspace_control", workspace="a", action="stop")["isError"])
+        self.assertEqual(d.methods(), ["workspace.stop"])
+
+    def test_renaming_the_pinned_workspace_moves_the_pin(self):
+        s, d = server("pin")
+        tool(s, "workspace_control", action="rename", new_name="renamed")
+        tool(s, "screenshot")
+        self.assertEqual(d.params("screen.screenshot")[0]["workspace"], "renamed")
+
+    def test_input_and_display_tools(self):
+        s, d = server()
+        tool(s, "double_click", workspace="a", x=1, y=2)
+        self.assertEqual(d.calls[-1], ("input.click", {"workspace": "a", "x": 1, "y": 2, "count": 2}))
+        tool(s, "configure_display", workspace="a", width=800)
+        self.assertEqual(d.calls[-1], ("workspace.configure", {"workspace": "a", "width": 800}))
+        self.assertIn("E_BAD_ARGS", text(tool(s, "configure_display", workspace="a")))
+
+    def test_screenshot_file_is_relative_and_names_the_process(self):
+        s, d = server()
+        tool(s, "screenshot", workspace="a")
+        tool(s, "screenshot", workspace="a")
+        paths = [p["path"] for p in d.params("screen.screenshot")]
+        self.assertFalse(os.path.isabs(paths[0]))
+        self.assertIn(str(os.getpid()), paths[0])
+        self.assertNotEqual(paths[0], paths[1])
 
     def test_describe_screen_without_backend_is_honest(self):
-        for k in ("AW_VISION_URL", "AW_VISION_MODEL"):
-            os.environ.pop(k, None)
-        s = server([ws("mine", "claude-code")], default="mine")
-        r = self.rpc(s, "tools/call", {"name": "describe_screen", "arguments": {}})["result"]
+        s, _ = server()
+        with mock.patch.dict(os.environ):
+            for k in ("AW_VISION_URL", "AW_VISION_MODEL"):
+                os.environ.pop(k, None)
+            r = tool(s, "describe_screen", workspace="a")
         self.assertTrue(r["isError"])
-        self.assertIn("E_NO_VISION", r["content"][0]["text"])
+        self.assertIn("E_NO_VISION", text(r))
 
-    def test_agent_cannot_destroy_or_control_another_workspace(self):
-        s = server([ws("mine", "claude-code")], default="mine")
-        r = self.rpc(s, "tools/call", {"name": "workspace_control", "arguments": {"action": "destroy"}})
-        self.assertTrue(r["result"]["isError"] or "error" in r)
-        self.assertFalse([c for c in s.client.calls if c[0] == "workspace.destroy"])
-        r = self.rpc(s, "tools/call", {"name": "workspace_control",
-                                       "arguments": {"action": "stop", "workspace": "someone-else"}})["result"]
-        self.assertIn("E_FORBIDDEN", r["content"][0]["text"])
 
-    def test_provisioning_can_be_switched_off(self):
-        os.environ["AW_PROVISION"] = "0"
-        try:
-            s = server([], auto=True)
-            r = self.rpc(s, "tools/call", {"name": "screenshot", "arguments": {}})["result"]
-            self.assertTrue(r["isError"])
-            self.assertIn("E_NEEDS_HUMAN", r["content"][0]["text"])
-            self.assertFalse([c for c in s.client.calls if c[0] == "workspace.create"])
-        finally:
-            del os.environ["AW_PROVISION"]
+def entry(name, exe, categories="", extra=""):
+    return f"[Desktop Entry]\nType=Application\nName={name}\nExec={exe} %U\nCategories={categories}\n{extra}"
 
-    def test_missing_admin_credential_asks_the_human(self):
-        s = server([], auto=True)
-        real = s.client.call
-        def call(m, **p):
-            if m in ("workspace.list", "workspace.create"):
-                raise ApiError("E_NO_CREDENTIALS", "no admin token")
-            return real(m, **p)
-        s._prov = type("P", (), {"call": staticmethod(call)})()
-        r = self.rpc(s, "tools/call", {"name": "screenshot", "arguments": {}})["result"]
-        self.assertIn("E_NEEDS_HUMAN", r["content"][0]["text"])
-        self.assertIn("agent-workspaces create --name claude-code-proj", r["content"][0]["text"])
 
-    def test_screenshot_file_is_requested_relative_to_the_workspace_shots_dir(self):
-        s = server([ws("mine", "claude-code")], default="mine")
-        self.rpc(s, "tools/call", {"name": "screenshot", "arguments": {}})
-        p = [c for c in s.client.calls if c[0] == "screen.screenshot"][0][1]["path"]
-        self.assertFalse(os.path.isabs(p))
+CHROME = ("google-chrome", entry("Google Chrome", "/usr/local/bin/google-chrome", "WebBrowser;"))
+EDITOR = ("org.gnome.TextEditor", entry("Text Editor", "gnome-text-editor", "TextEditor;"))
 
-    def test_unknown_method(self):
-        self.assertEqual(self.rpc(server([]), "bogus")["error"]["code"], -32601)
+
+class Apps(unittest.TestCase):
+    def setUp(self):
+        sleep = mock.patch.object(mcp.time, "sleep")
+        sleep.start()
+        self.addCleanup(sleep.stop)
+        self.s, self.d = server()
+        self.windows = [{"windows": []}]
+        self.d.on["window.list"] = lambda p: self.windows.pop(0) if self.windows else {"windows": [{}]}
+
+    def test_command_string_is_split_without_a_shell(self):
+        tool(self.s, "launch_app", workspace="a", command="gnome-calculator --x; rm -rf /")
+        self.assertEqual(self.d.params("workspace.launch")[0]["argv"],
+                         ["gnome-calculator", "--x;", "rm", "-rf", "/"])
+
+    def test_launch_uses_the_host_apps_as_the_user(self):
+        host = [apps.parse_desktop_text(*CHROME), apps.parse_desktop_text(*EDITOR)]
+        with mock.patch.object(apps, "list_apps", return_value=host):
+            out = text(tool(self.s, "list_apps", workspace="a"))
+            r = tool(self.s, "launch_app", workspace="a", app="browser", args=["https://example.org"])
+            self.assertFalse(r["isError"], r)
+            self.assertEqual(r["content"][0]["type"], "image")
+            self.windows = [{"windows": []}]
+            self.assertFalse(tool(self.s, "launch_app", workspace="a", app="text editor")["isError"])
+        self.assertIn("browser: google-chrome", out)
+        self.assertIn("text editor: org.gnome.TextEditor", out)
+        argv = self.d.params("workspace.launch")[0]["argv"]
+        self.assertEqual((argv[0], argv[-1]), ("/usr/local/bin/google-chrome", "https://example.org"))
+        self.assertIn("--ozone-platform=wayland", argv)
+        self.assertEqual(self.d.params("workspace.launch")[1]["argv"], ["gnome-text-editor"])
+        self.assertEqual(self.d.methods().count("workspace.launch"), 2)
+        self.assertNotIn("browser.launch", self.d.methods())
+        self.assertNotIn("exec.run", self.d.methods())
+
+    def test_a_program_that_exits_cleanly_or_runs_on_is_not_an_error(self):
+        for state in ({"running": False, "exit_code": 0}, {"running": True, "exit_code": None}):
+            self.d.on["exec.status"] = {"job": 1, "output": "", **state}
+            self.windows = [{"windows": []}]
+            self.assertFalse(tool(self.s, "launch_app", workspace="a", command=["calc"])["isError"])
+
+    def test_parse_and_deny(self):
+        self.assertIsNone(apps.parse_desktop_text("x", entry("X", "x", extra="NoDisplay=true")))
+        self.assertIsNone(apps.parse_desktop_text("x", ""))
+        listed = apps.list_apps_from([("x", entry("X", "x", extra="Hidden=true")), ("x", entry("X", "x")), CHROME,
+                                      EDITOR], deny=["chrome"])
+        self.assertEqual([a["id"] for a in listed], ["org.gnome.TextEditor"])
+
+
+    def test_chromium_gets_its_flags_and_keeps_the_user_profile(self):
+        app = apps.parse_desktop_text("google-chrome", entry("Google Chrome", "google-chrome", "WebBrowser;"))
+        argv = apps.launch_argv(app)
+        self.assertEqual(argv[0], "google-chrome")
+        self.assertNotIn("--user-data-dir", " ".join(argv))
+        self.assertNotIn("--password-store=basic", argv)
 
 
 if __name__ == "__main__":

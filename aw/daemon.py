@@ -1,50 +1,67 @@
 """agent-workspacesd: the workspace manager daemon.
 
-Local API: newline-delimited JSON over a user-only unix socket (docs/api.md).
-The daemon never opens or reads any host display socket; it only talks to the compositors of
-workspaces it manages, via their own socket paths.
+Local API: newline-delimited JSON over a unix socket that only your own user can open (docs/api.md). Whoever can open
+it is you, so there is nothing to log in to: no tokens, scopes, grants or approvals.
+
+A workspace is a named desktop workspace of YOUR GNOME Shell. The daemon starts the relay of each workspace
+(aw/wlproxy.py) and the apps and commands of its agent, all as you; it sees the windows of those apps through the GNOME
+Shell extension's D-Bus interface (aw/shellapi.py). Agents (MCP, `agent` envelope in each request) get workspaces of
+their own with `workspace.acquire`; nothing ever waits for a person.
 """
 from __future__ import annotations
 
 import base64
+import fcntl
 import json
 import os
 import queue
+import re
+import shlex
 import signal
 import socket
 import socketserver
-import subprocess
+import struct
 import sys
 import threading
 import time
 import traceback
 from typing import Any, Dict, List, Optional
 
-from . import API_VERSION, __version__, auth, paths
-from .auth import AuthError, Principal
-from .grants import GrantError, GrantStore
-from .manager import AGENT_KINDS, Manager, ManagerError
-from .session import SessionError
-from . import wl
-from .windows import WindowError
-from .browser_api import BrowserAPI
-from .policy_ext import POLICY_EXT
-
-auth.POLICY.update(POLICY_EXT)
+from . import API_VERSION, __version__, paths
+from .manager import AGENT_KINDS, Manager, ManagerError, auto_name
+from .native import NativeError
 
 INPUT_METHODS = {"input.move", "input.click", "input.drag", "input.type", "input.key", "input.scroll",
                  "window.action", "window.move", "window.resize", "window.set_geometry", "clipboard.set"}
+IDENTITY_KINDS = ("claude-code", "codex", "antigravity", "hermes", "other")
+SESSION_RE = re.compile(r"^[A-Za-z0-9_.:\-]{1,128}$")
+MAX_PROJECT = 120
 
 
-class Approval:
-    def __init__(self, aid, workspace, title, detail, kind):
-        self.id, self.workspace, self.title, self.detail, self.kind = aid, workspace, title, detail, kind
-        self.status, self.created, self.resolved = "pending", time.time(), None
+def peer_cred(sock) -> tuple:
+    """(pid, uid, gid) of the process on the other end of a unix socket, from the kernel."""
+    return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
 
-    def to_json(self):
-        return {"id": self.id, "workspace": self.workspace, "title": self.title, "detail": self.detail,
-                "kind": self.kind, "status": self.status, "created_at": self.created,
-                "resolved_at": self.resolved}
+
+class Ident:
+    """Who an agent request comes from: the `agent` envelope of the request (kind, session, project)."""
+
+    def __init__(self, kind: str, session: str, project: str, peer_pid: Optional[int]):
+        self.agent_kind, self.session, self.project, self.peer_pid = kind, session, project, peer_pid
+
+    @classmethod
+    def parse(cls, d: Any, peer_pid: Optional[int]) -> "Ident":
+        if not isinstance(d, dict):
+            raise ManagerError("E_BAD_IDENTITY", "this needs an 'agent' object with kind, session and project in "
+                               "the request")
+        kind, session, project = d.get("kind"), d.get("session"), d.get("project")
+        if kind not in IDENTITY_KINDS:
+            raise ManagerError("E_BAD_IDENTITY", f"agent.kind must be one of {list(IDENTITY_KINDS)}")
+        if not isinstance(session, str) or not SESSION_RE.fullmatch(session):
+            raise ManagerError("E_BAD_IDENTITY", f"agent.session must match {SESSION_RE.pattern}")
+        if not isinstance(project, str) or len(project) > MAX_PROJECT:
+            raise ManagerError("E_BAD_IDENTITY", f"agent.project must be a string of at most {MAX_PROJECT} characters")
+        return cls(kind, session, project, peer_pid)
 
 
 class EventBus:
@@ -79,41 +96,87 @@ class EventBus:
                 pass
 
 
-# Methods whose successful use is written to the audit log (never with parameters).
-AUDITED = {"workspace.create", "workspace.ensure_default", "workspace.destroy", "workspace.start", "workspace.stop", "workspace.pause",
-           "workspace.takeover", "workspace.resume", "workspace.configure", "workspace.assign", "workspace.rename",
-           "workspace.enter", "workspace.launch", "app.kill", "approval.request", "approval.resolve",
-           "credential.issue", "credential.rotate", "credential.revoke", "auth.exchange", "viewer.attach"}
+def _order(ws) -> tuple:
+    return (ws.order or 0, ws.created_at)
+
+
+def _numbered(base: str, n: int) -> str:
+    """The n-th name of a series ("base", "base-2", ...), within the 40 characters a name may have."""
+    if n == 1:
+        return base
+    suffix = f"-{n}"
+    return base[:40 - len(suffix)].rstrip("-._ ") + suffix
+
+
+def _is_numbered(name: str, base: str) -> bool:
+    m = re.search(r"-([0-9]{1,6})$", name)
+    return name == base or bool(m and int(m.group(1)) > 1 and name == _numbered(base, int(m.group(1))))
+
+
+def _seconds_or_bytes(value: Any, default: float, most: float) -> float:
+    if value is None:
+        return default
+    v = float(value)
+    if v != v:
+        raise ManagerError("E_BAD_ARGS", "not a number")
+    return min(max(v, 0), most)
+
+
+class RowPublisher:
+    """Tells the GNOME Shell extension which agent desktops there are: the RUNNING native workspaces, in order.
+    Changes arriving while a push is under way are folded into one more push."""
+    EVENTS = ["workspace.created", "workspace.destroyed", "workspace.renamed", "workspace.state",
+              "workspace.configured"]
+
+    def __init__(self, mgr: Manager, bus: EventBus):
+        self.mgr = mgr
+        self.api = mgr.shell_api()          # now, so that the bus it talks to is the one of this moment
+        self.q: "queue.Queue" = queue.Queue(maxsize=1)
+        self.q.put(None)                    # once at start
+        bus.subscribe(self.q, None, self.EVENTS)
+        threading.Thread(target=self._run, name="aw-row", daemon=True).start()
+
+    @staticmethod
+    def enabled() -> bool:
+        """Only the user's own daemon, or one told which bus to use: a test daemon never touches your Shell."""
+        default = os.path.join(paths.host_runtime_dir(), "agent-workspaces")
+        return bool(os.environ.get("AW_SHELL_BUS")) or os.path.normpath(paths.base_dir()) == os.path.normpath(default)
+
+    def rows(self) -> List[Dict[str, str]]:
+        with self.mgr.lock:
+            return [{"id": w.id, "name": w.name} for w in sorted(self.mgr.workspaces.values(), key=_order)
+                    if w.state == "running"]
+
+    def _run(self):
+        while True:
+            self.q.get()
+            try:
+                self.api.set_row(self.rows())
+            except Exception:  # noqa: BLE001  (no shell, or an older extension without SetRow)
+                pass
+
+
 MAX_LINE = 16 * 1024 * 1024
+MAX_STDIN = 8 * 1024 * 1024
+MAX_OUTPUT = 2 * 1024 * 1024
+MAX_WAIT = 600.0
+AGENT_MAX_WORKSPACES = 12          # running ones; AW_AGENT_MAX_WORKSPACES
 
 
 class Daemon:
     def __init__(self):
         self.bus = EventBus()
-        self._ensure_lock = threading.Lock()
+        self._ensure_lock = threading.Lock()        # ownership decisions only; never held while something starts
+        self._default_lock = threading.Lock()       # workspace.ensure_default
+        self._cap_lock = threading.Lock()           # the two sets below
+        self._starting: List[str] = []              # ids of agent workspaces being started
+        self._stopping: List[str] = []              # ids being stopped to make room
+        self._input_locks: Dict[str, threading.Lock] = {}
         self.mgr = Manager(emit=self.bus.emit)
-        self.creds = self.mgr.creds
-        self.audit = auth.AuditLog(paths.base_dir())
-        self.grants = GrantStore(paths.base_dir(), audit=self.audit, emit=self.bus.emit)
-        self.browser = BrowserAPI(self)
-        try:
-            self.browser.sweep()        # authorised profile copies exist only while a live grant backs them
-        except OSError:
-            pass
-
-        def sweeper():
-            while True:
-                time.sleep(30)
-                try:
-                    self.browser.sweep()
-                except Exception:
-                    pass
-        threading.Thread(target=sweeper, daemon=True).start()
-        self.approvals: Dict[str, Approval] = {}
-        self._aseq = 0
-        self.lock = threading.Lock()
+        for ws in [w for w in list(self.mgr.workspaces.values()) if w.closing]:
+            threading.Thread(target=self._finish_delete, args=(ws,), daemon=True).start()
         self.started = time.time()
-        self._watchers: Dict[str, threading.Thread] = {}
+        self.row = RowPublisher(self.mgr, self.bus) if RowPublisher.enabled() else None
 
     # ---- helpers
     def _resolve_id(self, ref: str) -> Optional[str]:
@@ -128,26 +191,17 @@ class Daemon:
             raise ManagerError("E_BAD_ARGS", "missing 'workspace'")
         return self.mgr.get(ref)
 
-    def _check_assignment(self, ws, p, pr: Optional[Principal] = None):
-        """Cooperative scoping for the ADMIN credential acting on behalf of an agent kind (CLI --as-agent).
-        A workspace credential is bound to its workspace by authorisation and needs no kind claim."""
-        if pr is not None and not pr.is_admin:
-            return
+    @staticmethod
+    def _actor(p, conn_state) -> str:
+        """'agent' for a request with an agent envelope (the MCP server) or one that names an agent kind; else the person
+        at the CLI or the GNOME extension. Only an agent is stopped by a manual takeover."""
         kind = p.get("agent_kind")
-        if kind and kind != "human" and ws.agent.get("kind") not in ("none", kind):
-            raise ManagerError("E_ASSIGNMENT", f"workspace {ws.name!r} is assigned to "
-                               f"{ws.agent.get('kind')}, not {kind}")
+        if conn_state.get("identity") or p.get("actor") == "agent" or (kind and kind != "human"):
+            return "agent"
+        return "human"
 
-    def _actor(self, p, pr: Optional[Principal]) -> str:
-        """'human' only for the admin credential that says so. A workspace credential is always an agent:
-        it cannot claim to be the person to bypass manual takeover."""
-        if pr is not None and pr.is_admin and (p.get("agent_kind") == "human" or p.get("actor") == "human"):
-            return "human"
-        return "agent"
-
-    def _guard_input(self, ws, p, pr: Optional[Principal] = None):
-        actor = self._actor(p, pr)
-        self._check_assignment(ws, p, pr)
+    def _guard_input(self, ws, p, conn_state):
+        actor = self._actor(p, conn_state)
         if actor == "agent" and ws.input_mode == "manual":
             self.bus.emit("input.rejected", {"id": ws.id, "name": ws.name, "reason": "manual_takeover"})
             raise ManagerError("E_PAUSED", f"workspace {ws.name!r} is in manual takeover: agent input is "
@@ -157,158 +211,254 @@ class Daemon:
     def _session(self, ws):
         return self.mgr.session(ws)
 
-    def _human_channel(self, conn_state) -> Optional[str]:
-        """Which human-only channel the caller is on, or None. Heuristics on the peer process (see
-        docs/security-model.md): an interactive terminal, the shipped viewer, GNOME Shell. A same-user
-        process can imitate them; an agent credential or MCP can not reach this code at all."""
-        if conn_state.get("human_channel"):     # set only by in-process (trusted) callers, never from the wire
-            return conn_state["human_channel"]
-        pid = conn_state.get("peer_pid")
-        if not pid:
-            return None
-        if auth.peer_has_tty(pid):
-            return "tty"
-        try:
-            with open(f"/proc/{pid}/cmdline", "rb") as f:
-                argv = f.read().split(b"\0")
-            if b"aw.viewer" in argv or any(a.endswith(b"aw/viewer.py") for a in argv):
-                return "viewer"
-            if os.path.basename(os.readlink(f"/proc/{pid}/exe")) == "gnome-shell":
-                return "gnome-shell"
-        except OSError:
-            pass
-        return None
-
-    def _audit_ctx(self, pr: Optional[Principal], conn_state) -> Dict[str, Any]:
-        return {"cred": pr.cred_id if pr else None, "who": pr.kind if pr else None,
-                "peer_pid": conn_state.get("peer_pid")}
-
-    # ---- authentication entry points
-    def _login(self, p, conn_state):
-        try:
-            pr = self.creds.authenticate(p.get("token"), conn_state.get("peer_pid"))
-        except AuthError as e:
-            self.audit.write("auth.failed", code=e.code, peer_pid=conn_state.get("peer_pid"))
-            raise ManagerError(e.code, e.message)
-        conn_state["principal"] = pr
-        return {"principal": pr.describe(), "api_version": API_VERSION}
-
-    def admin_state(self) -> Dict[str, Any]:
-        """Connection state of a trusted in-process caller acting as the admin credential (unit tests,
-        embedding). Never used on the wire."""
-        return {"principal": Principal("admin", None, auth.SCOPES, self.creds.admin_cred_id(), "admin"),
-                "human_channel": "in-process"}
-
-    def workspace_state(self, ws_ref: str, scopes=None) -> Dict[str, Any]:
-        """Connection state of an in-process caller holding the default credential of one workspace."""
-        wid = self._resolve_id(ws_ref)
-        rec = next((r for r in self.creds.by_hash.values() if r["ws"] == wid and r["kind"] == "default"), None)
-        return {"principal": Principal("workspace", wid, scopes or auth.AGENT_DEFAULT_SCOPES,
-                                       rec["id"] if rec else "none")}
-
     # ---- dispatch
     def handle(self, method: str, p: Dict[str, Any], conn_state: Dict[str, Any]) -> Any:
-        """Authorise, then dispatch. `conn_state["principal"]` is set by auth.login (or by the transport for
-        a per-request token). With no principal only `hello` and `auth.login` work: fail closed."""
         if not isinstance(p, dict):
             raise ManagerError("E_BAD_ARGS", "params must be an object")
-        if method == "auth.login":
-            return self._login(p, conn_state)
-        pr: Optional[Principal] = conn_state.get("principal")
         try:
-            auth.authorize(pr, method, p, self._resolve_id, self.creds)
-        except AuthError as e:
-            self.audit.write("auth.denied", method=method, code=e.code, workspace=p.get("workspace")
-                             if isinstance(p.get("workspace"), str) else None, **self._audit_ctx(pr, conn_state))
-            raise ManagerError(e.code, e.message)
-        try:
-            result = self._dispatch(method, p, conn_state, pr)
-        except (OSError, wl.WaylandError, SessionError):
-            # The connection to a workspace compositor broke mid-call. If the compositor is gone this becomes a
-            # clean E_NOT_RUNNING (and the workspace is recorded as stopped); if something else is serving the
-            # socket, E_ROUTING; otherwise the cached connection is dropped so the next call starts fresh.
+            return self._dispatch(method, p, conn_state)
+        except OSError:
+            # The connection to a workspace broke mid-call. If its relay is gone this becomes a clean E_NOT_RUNNING
+            # (and the workspace is recorded as stopped); otherwise the cached connection is dropped so the next call
+            # starts fresh.
             ref = p.get("workspace")
             ws = self.mgr.workspaces.get(self._resolve_id(ref) or "") if isinstance(ref, str) else None
             if ws is not None and ws.state == "running":
                 self.mgr.check_after_failure(ws)
-                raise ManagerError("E_SESSION", f"the connection to workspace {ws.name!r}'s compositor failed; "
-                                   "the operation may not have been applied. The connection was reset: try again")
+                raise ManagerError("E_SESSION", f"the connection to workspace {ws.name!r} failed; the operation may "
+                                   "not have been applied. The connection was reset: try again")
+            if isinstance(ref, str) and method.split(".")[0] in ("input", "screen", "window", "clipboard"):
+                if ws is None:
+                    raise ManagerError("E_NOT_FOUND", f"no workspace {ref!r}: it was deleted during this call")
+                raise ManagerError("E_NOT_RUNNING", f"workspace {ws.name!r} was stopped during this call")
             raise
-        if method in AUDITED:
-            self.audit.write("request", method=method, workspace=p.get("workspace") if isinstance(
-                p.get("workspace"), str) else None, **self._audit_ctx(pr, conn_state))
-        return result
 
-    def _own(self, pr: Optional[Principal], ws_id: str) -> bool:
-        return pr is None or pr.is_admin or pr.ws_id == ws_id
+    def _ordered(self) -> List[Any]:
+        with self.mgr.lock:
+            return sorted(self.mgr.workspaces.values(), key=_order)
 
-    def _dispatch(self, method: str, p: Dict[str, Any], conn_state: Dict[str, Any], pr: Optional[Principal]) -> Any:
+    def _list(self, p, ident: Optional[Ident]) -> Dict[str, Any]:
+        allw = [self.mgr.summary(w) for w in self._ordered()]
+        if p.get("agent_kind"):
+            allw = [w for w in allw if w["agent"]["kind"] in (p["agent_kind"], "none")]
+        if ident is not None:
+            allw = [dict(w, mine=bool(w["owner"] and self.mgr.workspaces[w["id"]].owner.get("session") == ident.session))
+                    for w in allw]
+        return {"workspaces": allw}
+
+    # ---- what an agent session gets
+    @staticmethod
+    def _owner_of(ident: Ident) -> Dict[str, Any]:
+        return {"session": ident.session, "kind": ident.agent_kind, "project": ident.project, "holders": []}
+
+    def _claimable(self, ws, ident: Ident) -> bool:
+        """May this session take over a workspace it does not own? Only an idle one of its own agent kind."""
+        if ws.destroying or ws.closing or ws.agent.get("kind") != ident.agent_kind:
+            return False
+        o = ws.owner
+        return o is None or (o.get("kind") == ident.agent_kind and o.get("project") == ident.project
+                             and o.get("session") != ident.session and not self.mgr.held(ws))
+
+    def _acquire(self, p, ident: Ident) -> Dict[str, Any]:
+        """A workspace of the session's own, running. Decided under the lock, started outside it."""
+        name = p.get("name") or None
+        if name is not None and not isinstance(name, str):
+            raise ManagerError("E_BAD_NAME", "name must be a string")
+        size = {k: int(p[k]) for k in ("width", "height") if p.get(k) is not None}
+        if not (320 <= size.get("width", 320) <= 7680 and 240 <= size.get("height", 240) <= 4320):
+            raise ManagerError("E_BAD_SIZE", "width 320-7680, height 240-4320")
+        if not self.mgr.native_available():
+            raise ManagerError("E_NO_SHELL", "the AgentWorkspaces GNOME Shell extension is not running in this "
+                               "session (enable it, then log out and in once)")
+        with self._ensure_lock:
+            mine = [w for w in self._ordered() if w.owner and w.owner.get("session") == ident.session]
+            ws, created = self._choose(name, ident, size, exclusive=p.get("exclusive") is True)
+            previous = ws.owner
+            if ws not in mine and not created:
+                self.mgr.set_owner(ws, self._owner_of(ident))
+            if ident.peer_pid:
+                self.mgr.add_holder(ws, ident.peer_pid)
+        stopped: List[str] = []
+        try:
+            if ws.state != "running":
+                stopped = self._start_for_agent(ws, ident)
+        except Exception as e:
+            if created:
+                try:
+                    self._destroy(ws)
+                except ManagerError:
+                    traceback.print_exc()           # the reason it did not start matters more
+            elif getattr(e, "code", None) == "E_LIMIT" and ws not in mine:
+                self.mgr.set_owner(ws, previous)    # nothing was started: it was not taken
+            raise
+        if size and not created and any(getattr(ws, k) != v for k, v in size.items()):
+            try:
+                self.mgr.configure(ws.id, **size)
+            except (ManagerError, NativeError, OSError) as e:
+                self.bus.emit("workspace.warning", {"id": ws.id, "name": ws.name, "message": f"resize: {e}"})
+        return dict(self.mgr.summary(ws), created=created, attached=not created,
+                    also_yours=[w.name for w in mine
+                                if w is not ws and not self.mgr.held_by_another(w, ident.peer_pid)], stopped=stopped,
+                    existing_work=not created and ws not in mine)
+
+    def _choose(self, name: Optional[str], ident: Ident, size: Dict[str, int], exclusive: bool = False) -> tuple:
+        """(workspace, created) for workspace.acquire; a new one is only recorded, not started. Holds _ensure_lock."""
+        def create(new_name: str):
+            return self.mgr.create(new_name, agent_kind=ident.agent_kind, owner=self._owner_of(ident),
+                                   start=False, **size), True
+
+        if name:
+            try:
+                ws = self.mgr.get(name)
+            except ManagerError as e:
+                if e.code != "E_NOT_FOUND":
+                    raise
+                return create(name)
+            if ws.closing:
+                raise ManagerError("E_BUSY", f"workspace {ws.name!r} is being deleted. Use another name")
+            mine = ws.owner and ws.owner.get("session") == ident.session
+            if exclusive and mine and self.mgr.held_by_another(ws, ident.peer_pid):
+                raise ManagerError("E_IN_USE", f"workspace {ws.name!r} is in use by another agent of this session")
+            if mine or self._claimable(ws, ident):
+                return ws, False
+            if ws.agent.get("kind") == "none" and not ws.owner:
+                return ws, False                # an unassigned workspace of yours: any agent may use it
+            raise ManagerError("E_NOT_OWNER", f"workspace {ws.name!r} belongs to another agent session or project; "
+                               "call ensure_workspace without a name to get your own, or ask the user to run "
+                               f"`agent-workspaces assign {shlex.quote(ws.name)} {ident.agent_kind}`")
+        base = auto_name(ident.agent_kind, ident.project)
+        for ws in self._ordered():
+            # without a name: never one in use (a job, a person at the controls), and an ownerless one only when it
+            # carries this project's own name
+            if (self._claimable(ws, ident) and ws.input_mode != "manual" and not self.mgr.running_job(ws)
+                    and (ws.owner or _is_numbered(ws.name, base))):
+                return ws, False
+        n = 1
+        while True:
+            try:
+                return create(_numbered(base, n))
+            except ManagerError as e:
+                if e.code != "E_EXISTS":
+                    raise
+                n += 1
+
+    def _start_for_agent(self, ws, ident: Ident) -> List[str]:
+        """Start within the cap on running agent workspaces, first stopping (never deleting) the oldest idle ones when
+        it is reached. Returns their names."""
+        try:
+            limit = int(os.environ.get("AW_AGENT_MAX_WORKSPACES") or AGENT_MAX_WORKSPACES)
+        except ValueError:
+            limit = AGENT_MAX_WORKSPACES
+        m = self.mgr
+        with self._cap_lock:
+            others = [w for w in self._ordered() if w is not ws and w.owner and w.id not in self._stopping
+                      and (w.state in ("running", "starting") or w.id in self._starting)]
+            over = len(others) + 1 - limit if ws.state != "running" else 0
+            victims = []
+            for w in others:
+                if len(victims) >= over:
+                    break
+                if (w.state == "running" and w.id not in self._starting and w.input_mode != "manual"
+                        and not m.held(w) and not m.running_job(w)):
+                    victims.append(w)
+            if len(victims) < over:
+                mine = [w.name for w in others if w.owner.get("session") == ident.session]
+                raise ManagerError("E_LIMIT", f"the limit of {limit} running agent workspaces is reached "
+                                   "(AW_AGENT_MAX_WORKSPACES) and none is idle. Yours that are running: "
+                                   f"{', '.join(mine) or 'none'}. Stop or delete one you no longer need")
+            self._starting.append(ws.id)
+            self._stopping += [w.id for w in victims]
+        try:
+            for w in victims:
+                m.stop(w)
+            m.start(ws)
+        finally:
+            with self._cap_lock:
+                self._starting.remove(ws.id)
+                for w in victims:
+                    self._stopping.remove(w.id)
+        return [w.name for w in victims]
+
+    def _destroy(self, ws) -> None:
+        self.mgr.destroy(ws.id)
+        self._input_locks.pop(ws.id, None)
+
+    def _finish_delete(self, ws) -> None:
+        """A daemon died while deleting this workspace. On failure it stays marked: unusable until deleted again."""
+        try:
+            self._destroy(ws)
+        except ManagerError:
+            traceback.print_exc()
+
+    # ---- commands (jobs) inside a workspace: ordinary processes of yours, with your environment and HOME
+    def _exec(self, method: str, p, conn_state) -> Dict[str, Any]:
+        m = self.mgr
+        ws = self._ws(p)
+        if method == "exec.kill":
+            n = int(p["job"])
+            m.kill_app(ws, n)
+            return {"ok": True, "running": m.job(ws, n, max_bytes=0)["running"]}
+        wait = _seconds_or_bytes(p.get("wait"), 0.0, MAX_WAIT)
+        max_bytes = int(_seconds_or_bytes(p.get("max_bytes"), 30000, MAX_OUTPUT))
+        if method == "exec.status":
+            return m.job(ws, int(p["job"]), wait=wait, max_bytes=max_bytes)
+        argv, cwd, env, data = p.get("argv"), p.get("cwd"), p.get("env"), p.get("stdin_b64")
+        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
+            raise ManagerError("E_BAD_ARGS", "'argv' must be a non-empty list of strings")
+        if cwd is not None and not isinstance(cwd, str):
+            raise ManagerError("E_BAD_ARGS", "'cwd' must be a string")
+        if env is not None and not (isinstance(env, dict) and all(isinstance(v, str) for v in env.values())):
+            raise ManagerError("E_BAD_ARGS", "'env' must map names to strings")
+        if data is not None:
+            if not isinstance(data, str) or len(data) > (MAX_STDIN + 2) // 3 * 4:
+                raise ManagerError("E_BAD_ARGS", f"'stdin_b64' must be base64 of at most {MAX_STDIN} bytes")
+            data = base64.b64decode(data, validate=True)
+            if len(data) > MAX_STDIN:
+                raise ManagerError("E_BAD_ARGS", f"'stdin_b64' must be base64 of at most {MAX_STDIN} bytes")
+        n = m.launch(ws, argv, cwd=cwd, extra_env=env, stdin_data=data, kind="job")["app"]
+        actor = self._actor(p, conn_state)
+        if not (p.get("ephemeral") and actor == "human"):
+            m.note_action(ws, "exec", actor)
+        res = m.job(ws, n, wait=wait, max_bytes=max_bytes)
+        if p.get("ephemeral") and not res["running"]:
+            m.forget(ws, n)
+        return res
+
+    def _dispatch(self, method: str, p: Dict[str, Any], conn_state: Dict[str, Any]) -> Any:
         m = self.mgr
         if method == "hello":
             return {"api_version": API_VERSION, "daemon_version": __version__,
                     "agent_kinds": {k: v for k, v in AGENT_KINDS.items()}, "uptime": time.time() - self.started,
-                    "systemd_scopes": m.use_systemd,
-                    "auth": {"required": True, "login": "auth.login", "per_request_field": "token"}}
-        if method == "auth.whoami":
-            return pr.describe()
-        if method == "auth.exchange":
-            try:
-                if pr.is_admin:
-                    wid = self._ws(p).id
-                    scopes, ttl = auth.downscope(Principal("workspace", wid, auth.AGENT_DEFAULT_SCOPES, "admin"),
-                                                 p.get("scopes"), p.get("ttl_seconds"))
-                else:
-                    wid = pr.ws_id
-                    scopes, ttl = auth.downscope(pr, p.get("scopes"), p.get("ttl_seconds"))
-                cid, tok, exp = self.creds.issue(wid, scopes, ttl, label=f"exchange:{pr.cred_id}")
-            except AuthError as e:
-                raise ManagerError(e.code, e.message)
-            return {"token": tok, "credential": cid, "workspace": wid, "scopes": scopes, "expires_at": exp}
-        if method.startswith("credential."):
-            return self._credential(method, p)
-        if method.startswith("grant."):
-            return self._grant(method, p, conn_state, pr)
-        if method.startswith("browser."):
-            return self.browser.handle(method, p, conn_state, pr)
-        if method == "audit.tail":
-            return {"events": self.audit.tail(int(p.get("n", 50)))}
+                    "systemd_scopes": m.use_systemd}
         if method == "workspace.list":
-            allw = [m.summary(w) for w in sorted(m.workspaces.values(), key=lambda w: w.created_at)]
-            if pr is not None and not pr.is_admin:
-                allw = [w for w in allw if w["id"] == pr.ws_id]      # a workspace credential sees only its own
-            if p.get("agent_kind"):
-                allw = [w for w in allw if w["agent"]["kind"] in (p["agent_kind"], "none")]
-            for w in allw:
-                w["pending_approvals"] = sum(1 for a in self.approvals.values()
-                                             if a.workspace == w["id"] and a.status == "pending")
-            return {"workspaces": allw}
+            ident = Ident.parse(conn_state["identity"], conn_state.get("peer_pid")) if conn_state.get("identity") else None
+            return self._list(p, ident)
+        if method == "workspace.acquire":
+            return self._acquire(p, Ident.parse(conn_state.get("identity"), conn_state.get("peer_pid")))
+        if method in ("exec.run", "exec.status", "exec.kill"):
+            return self._exec(method, p, conn_state)
         if method in ("workspace.get", "workspace.status"):
             ws = self._ws(p)
             d = m.summary(ws)
             d["usage"] = m.usage(ws)
-            d["pending_approvals"] = sum(1 for a in self.approvals.values()
-                                         if a.workspace == ws.id and a.status == "pending")
+            d["finished_jobs"] = m.finished_jobs(ws)
             try:
                 d["windows"] = self.mgr.winmgr(ws).list() if ws.state == "running" else []
-            except ManagerError:
+            except (ManagerError, NativeError):
                 d["windows"] = []
             return d
         if method == "workspace.create":
-            allowed = ("agent_kind", "agent_label", "width", "height", "scale", "gpu", "clipboard",
-                       "window_policy", "home", "memory_max", "render_node", "xwayland", "sandbox", "sandbox_mounts", "sandbox_net", "audio")
-            kw = {k: p[k] for k in allowed if k in p}
-            ws = m.create(p.get("name", ""), start=p.get("start", True), **kw)
-            d = m.summary(ws)
-            d["token_file"] = self.creds.token_path(ws.id)
-            return d
+            allowed = ("agent_kind", "agent_label", "width", "height", "scale", "window_policy")
+            ws = m.create(p.get("name", ""), start=p.get("start", True), **{k: p[k] for k in allowed if k in p})
+            return m.summary(ws)
         if method == "workspace.ensure_default":
             # Idempotent: the default desktop for people ("agents", no agent assigned). Created on first use, started
-            # when stopped, otherwise returned as it is. Used by the shell extension when Ctrl+Shift+Alt+Up is pressed with
+            # when stopped, otherwise returned as it is. Used by the shell extension when Ctrl+Alt+Up is pressed with
             # nothing running, so the agent desktop is always there to go to.
             name = p.get("name") or "agents"
             if not isinstance(name, str):
                 raise ManagerError("E_BAD_NAME", "name must be a string")
-            with self._ensure_lock:
+            with self._default_lock:
                 try:
                     ws = m.get(name)
                     created = False
@@ -328,19 +478,19 @@ class Daemon:
             return m.summary(m.assign(self._ws(p).id, p.get("agent_kind", "none"), p.get("agent_label", "")))
         if method == "workspace.configure":
             ws = self._ws(p)
-            keys = ("width", "height", "scale", "gpu", "clipboard", "window_policy", "memory_max", "audio")
+            keys = ("width", "height", "scale", "window_policy")
             return m.summary(m.configure(ws.id, **{k: p.get(k) for k in keys}))
         if method == "workspace.start":
-            return m.summary(m.start(self._ws(p)))
+            ws = self._ws(p)
+            if conn_state.get("identity"):
+                stopped = self._start_for_agent(ws, Ident.parse(conn_state["identity"], conn_state.get("peer_pid")))
+                return dict(m.summary(ws), stopped=stopped)
+            return m.summary(m.start(ws))
         if method == "workspace.stop":
             m.stop(self._ws(p))
             return {"ok": True}
         if method == "workspace.destroy":
-            ws = self._ws(p)
-            m.destroy(ws.id)
-            self.grants.drop_workspace(ws.id)
-            self.browser.drop_workspace(ws.id)
-            self.approvals = {k: a for k, a in self.approvals.items() if a.workspace != ws.id}
+            self._destroy(self._ws(p))
             return {"ok": True}
         if method in ("workspace.pause", "workspace.takeover"):
             return m.summary(m.set_input_mode(self._ws(p).id, "manual", p.get("reason", "")))
@@ -349,196 +499,54 @@ class Daemon:
         if method == "workspace.usage":
             return m.usage(self._ws(p))
         if method == "workspace.enter":
-            return self._enter(p)
+            try:
+                m.shell_api().call_public("Enter")      # the agent desktop is a GNOME workspace: going there is a switch
+            except Exception as e:  # noqa: BLE001
+                raise ManagerError("E_NO_SHELL", str(e))
+            return {"launched": False, "native": True, "entered": True}
         if method == "workspace.launch":
             ws = self._ws(p)
-            self._check_assignment(ws, p, pr)
             argv = p.get("argv")
             if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
                 raise ManagerError("E_BAD_ARGS", "'argv' must be a list of strings")
-            m.note_action(ws, "launch", self._actor(p, pr))
+            m.note_action(ws, "launch", self._actor(p, conn_state))
             return m.launch(ws, argv, cwd=p.get("cwd"), extra_env=p.get("env"))
         if method == "app.list":
-            ws = self._ws(p)
-            return {"apps": m.summary(ws)["apps"]}
+            return {"apps": m.summary(self._ws(p))["apps"]}
         if method == "app.kill":
             m.kill_app(self._ws(p), int(p["app"]))
             return {"ok": True}
         if method == "screen.screenshot":
-            return self._screenshot(p, pr)
+            return self._screenshot(p, conn_state)
         if method == "screen.info":
             ws = self._ws(p)
-            self._check_assignment(ws, p, pr)
             info = self._session(ws).display_info()
             info["workspace"] = ws.name
-            info["x_display"] = ws.x_display
             return info
         if method == "window.list":
-            ws = self._ws(p)
-            self._check_assignment(ws, p, pr)
-            return {"windows": self.mgr.winmgr(ws).list()}
+            return {"windows": self.mgr.winmgr(self._ws(p)).list()}
         if method in INPUT_METHODS:
-            return self._input(method, p, pr)
+            return self._input(method, p, conn_state)
         if method == "clipboard.get":
-            ws = self._ws(p)
-            self._check_assignment(ws, p, pr)
-            return {"text": self._session(ws).get_clipboard()}
-        if method == "audio.info":
-            ws = self._ws(p)
-            self._check_assignment(ws, p, pr)
-            return m.audio_info(ws)
-        if method == "audio.record":
-            ws = self._ws(p)
-            self._check_assignment(ws, p, pr)
-            path = p.get("path")
-            if path:
-                path = self._shot_path(ws, str(path), pr)      # a workspace credential writes only inside <ws>/shots
-            m.note_action(ws, "audio.record", self._actor(p, pr))
-            return m.audio_record(ws, float(p.get("seconds", 3)), path)
-        if method == "audio.route":
-            ws = self._ws(p)
-            channel = self._human_channel(conn_state)
-            if channel is None:
-                self.audit.write("audio.route_refused", workspace=ws.id, **self._audit_ctx(pr, conn_state))
-                raise ManagerError("E_NOT_HUMAN_CHANNEL", "routing a workspace's audio to the host speakers is "
-                                   "only accepted from a human channel: run `agent-workspaces audio-route` in an "
-                                   "interactive terminal")
-            res = m.audio_route(ws, p.get("to", ""), p.get("host_remote"), p.get("sink"))
-            self.audit.write("audio.route", workspace=ws.id, to=res["to"], channel=channel)
-            return res
-        if method == "viewer.attach":
-            ws = self._ws(p)
-            conn_state.setdefault("viewer_of", []).append(ws.id)
-            ws.viewers += 1
-            self.bus.emit("viewer.attached", {"id": ws.id, "name": ws.name, "viewers": ws.viewers})
-            return {"ok": True, "viewers": ws.viewers}
-        if method == "approval.request":
-            ws = self._ws(p)
-            self._check_assignment(ws, p, pr)
-            with self.lock:
-                self._aseq += 1
-                a = Approval(f"a{self._aseq}", ws.id, p.get("title", "Agent needs input"),
-                             p.get("detail", ""), p.get("kind", "input"))
-                self.approvals[a.id] = a
-            self.bus.emit("approval.requested", {"id": ws.id, "name": ws.name, "approval": a.to_json()})
-            return a.to_json()
-        if method == "approval.list":
-            items = [a.to_json() for a in self.approvals.values()
-                     if (not p.get("workspace") or a.workspace == self._ws(p).id)
-                     and self._own(pr, a.workspace)
-                     and (not p.get("pending") or a.status == "pending")]
-            return {"approvals": items}
-        if method == "approval.get":
-            a = self.approvals.get(p.get("id"))
-            if not a or not self._own(pr, a.workspace):
-                raise ManagerError("E_NOT_FOUND", "no such approval")
-            return a.to_json()
-        if method == "approval.resolve":
-            a = self.approvals.get(p.get("id"))
-            if not a:
-                raise ManagerError("E_NOT_FOUND", "no such approval")
-            if p.get("decision") not in ("approved", "denied"):
-                raise ManagerError("E_BAD_ARGS", "decision must be approved|denied")
-            a.status, a.resolved = p["decision"], time.time()
-            ws = m.workspaces.get(a.workspace)
-            self.bus.emit("approval.resolved", {"id": a.workspace, "name": ws.name if ws else "",
-                                                "approval": a.to_json()})
-            return a.to_json()
+            return {"text": self._session(self._ws(p)).get_clipboard()}
         raise ManagerError("E_UNKNOWN_METHOD", f"unknown method {method!r}")
 
-    # ---- credentials (admin only; policy enforced before we get here)
-    def _credential(self, method: str, p):
-        if method == "credential.rotate" and p.get("admin"):
-            self.creds.rotate_admin()
-            return {"token_file": self.creds.admin_token_path, "note": "existing admin connections end now"}
+    def _screenshot(self, p, conn_state):
+        from .native import png_size
         ws = self._ws(p)
-        try:
-            if method == "credential.list":
-                return {"credentials": self.creds.list(ws.id), "token_file": self.creds.token_path(ws.id)}
-            if method == "credential.rotate":
-                return {"token_file": self.creds.rotate(ws.id)}
-            if method == "credential.revoke":
-                n = self.creds.revoke(ws.id, p.get("id"), include_default=bool(p.get("all")))
-                return {"revoked": n}
-            if method == "credential.issue":
-                scopes = p.get("scopes") or list(auth.AGENT_DEFAULT_SCOPES)
-                cid, tok, exp = self.creds.issue(ws.id, scopes, p.get("ttl_seconds", auth.DEFAULT_TTL),
-                                                 label=str(p.get("label", "")))
-                return {"credential": cid, "token": tok, "workspace": ws.id, "scopes": scopes,
-                        "expires_at": exp}
-        except AuthError as e:
-            raise ManagerError(e.code, e.message)
-        raise ManagerError("E_UNKNOWN_METHOD", f"unknown method {method!r}")
-
-    # ---- human-only grants
-    def _grant(self, method: str, p, conn_state, pr: Optional[Principal]):
-        try:
-            if method == "grant.request":
-                ws = self._ws(p)
-                g = self.grants.request(ws.id, str(p.get("kind", "")), p.get("resource", ""), p.get("detail", ""))
-                return g.to_json()
-            if method == "grant.list":
-                wid = self._ws(p).id if p.get("workspace") else None
-                if pr is not None and not pr.is_admin:
-                    wid = pr.ws_id
-                return {"grants": self.grants.list(wid, bool(p.get("pending")))}
-            if method == "grant.check":
-                ws = self._ws(p)
-                g = self.grants.is_granted(ws.id, str(p.get("kind", "")), str(p.get("resource", "") or ""))
-                return {"granted": g is not None, "expires_at": g.expires if g else None}
-            # resolve / revoke: human channel only
-            channel = self._human_channel(conn_state)
-            if channel is None:
-                self.audit.write("grant.refused_channel", method=method, **self._audit_ctx(pr, conn_state))
-                raise ManagerError("E_NOT_HUMAN_CHANNEL", f"{method} is only accepted from a human channel: run "
-                                   "`agent-workspaces grants approve|deny|revoke` in an interactive terminal "
-                                   "or use the viewer")
-            if method == "grant.resolve":
-                g = self.grants.resolve(str(p.get("id", "")), str(p.get("decision", "")),
-                                        p.get("ttl_seconds"), channel)
-                return g.to_json()
-            if method == "grant.revoke":
-                g = self.grants.revoke(str(p.get("id", "")), channel)
-                self.browser.sweep()        # an authorised browser-profile copy dies with its grant
-                return g.to_json()
-        except GrantError as e:
-            raise ManagerError(e.code, e.message)
-        raise ManagerError("E_UNKNOWN_METHOD", f"unknown method {method!r}")
-
-    def _shot_path(self, ws, path: str, pr: Optional[Principal]) -> str:
-        """The admin credential may write a screenshot anywhere it can. A workspace credential may only write
-        inside <workspace>/shots (a relative name or an absolute path inside it): an agent must not be able to
-        overwrite arbitrary files of the user with a PNG."""
-        if pr is None or pr.is_admin:
-            return path
-        d = paths.ensure_private_dir(os.path.join(ws.dir, "shots"))
-        full = path if os.path.isabs(path) else os.path.join(d, path)
-        parent = os.path.realpath(os.path.dirname(full))
-        if parent != os.path.realpath(d) or os.path.basename(full) in ("", ".", ".."):
-            raise ManagerError("E_BAD_ARGS", f"a workspace credential may only write screenshots into {d}")
-        return os.path.join(parent, os.path.basename(full))
-
-    def _screenshot(self, p, pr: Optional[Principal] = None):
-        ws = self._ws(p)
-        self._check_assignment(ws, p, pr)
         s = self._session(ws)
         t0 = time.perf_counter()
-        region = p.get("region")
-        w, h, rgb = s.capture_raw(region, bool(p.get("cursor")))
-        max_w = int(p.get("max_width") or 0)
-        if max_w and w > max_w:
-            w, h, rgb = _downscale(w, h, rgb, max_w)
-        from .session import encode_png
-        png = encode_png(w, h, rgb)
-        if not p.get("quiet"):   # quiet: a viewer thumbnail, not an action (keeps "activity" honest)
-            self.mgr.note_action(ws, "screenshot", self._actor(p, pr))
+        png = s.capture_png(p.get("region"), int(p.get("max_width") or 0))     # painted by GNOME Shell
+        w, h = png_size(png)
+        if not p.get("quiet"):   # quiet: a thumbnail, not an action (keeps "activity" honest)
+            self.mgr.note_action(ws, "screenshot", self._actor(p, conn_state))
         out: Dict[str, Any] = {"width": w, "height": h, "bytes": len(png), "format": "png",
                                "capture_ms": round((time.perf_counter() - t0) * 1000, 1),
                                "workspace": ws.name, "workspace_id": ws.id}
         path = p.get("path")
         if path:
-            path = self._shot_path(ws, str(path), pr)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            path = os.path.abspath(os.path.expanduser(str(path)))
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
             with os.fdopen(fd, "wb") as f:
                 f.write(png)
             out["path"] = path
@@ -546,9 +554,14 @@ class Daemon:
             out["base64"] = base64.b64encode(png).decode()
         return out
 
-    def _input(self, method: str, p, pr: Optional[Principal] = None):
+    def _input(self, method: str, p, conn_state):
         ws = self._ws(p)
-        actor = self._guard_input(ws, p, pr)
+        # one action at a time per workspace: two clients must never interleave the keys of a chord or a drag
+        with self._input_locks.setdefault(ws.id, threading.Lock()):
+            return self._input_locked(method, p, ws, conn_state)
+
+    def _input_locked(self, method: str, p, ws, conn_state):
+        actor = self._guard_input(ws, p, conn_state)
         s = self._session(ws)
         kind = method.split(".", 1)[1]
         wres = None
@@ -584,69 +597,20 @@ class Daemon:
             res["window"] = wres
         return res
 
-    def _enter(self, p):
-        ws = self._ws(p) if p.get("workspace") else None     # no workspace: the viewer opens where you left off
-        if ws is not None:
-            if ws.state != "running":
-                raise ManagerError("E_NOT_RUNNING", f"workspace {ws.name!r} is {ws.state}")
-            if p.get("takeover"):
-                self.mgr.set_input_mode(ws.id, "manual", "entered by user")
-            self.bus.emit("workspace.enter_requested", {"id": ws.id, "name": ws.name})
-        env = p.get("display_env") or {}
-        if not env.get("WAYLAND_DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
-            return {"launched": False, "reason": "no host display known; run `agent-workspaces enter` "
-                    "from a session terminal or pass display_env"}
-        e = {k: v for k, v in os.environ.items()}
-        if env.get("XDG_RUNTIME_DIR") and env["XDG_RUNTIME_DIR"] != os.environ.get("XDG_RUNTIME_DIR"):
-            # the desktop that asked lives in another runtime dir (another session): never hand it this
-            # daemon's session bus
-            e.pop("DBUS_SESSION_BUS_ADDRESS", None)
-        e.update({k: v for k, v in env.items() if k in ("WAYLAND_DISPLAY", "DISPLAY", "XDG_RUNTIME_DIR",
-                                                       "DBUS_SESSION_BUS_ADDRESS")})
-        viewer = [sys.executable, "-m", "aw.viewer"] + ([ws.name] if ws else []) + \
-                 (["--environment"] if p.get("environment") else (["--maximized"] if p.get("maximized") else []))
-        proc = subprocess.Popen(viewer, env=e, cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=open(os.path.join(paths.base_dir(), "viewer.log"), "ab"), start_new_session=True)
-        return {"launched": True, "pid": proc.pid}
-
-
-def _downscale(w: int, h: int, rgb: bytes, max_w: int):
-    """Box-free nearest-neighbour downscale with stdlib only (good enough for model input)."""
-    try:
-        from PIL import Image  # optional, better quality
-        im = Image.frombytes("RGB", (w, h), rgb)
-        nh = max(1, round(h * max_w / w))
-        im = im.resize((max_w, nh), Image.LANCZOS)
-        return max_w, nh, im.tobytes()
-    except ImportError:
-        pass
-    nh = max(1, round(h * max_w / w))
-    xs = [int(i * w / max_w) for i in range(max_w)]
-    out = bytearray(max_w * nh * 3)
-    for oy in range(nh):
-        sy = int(oy * h / nh)
-        row = rgb[sy * w * 3:(sy + 1) * w * 3]
-        o = oy * max_w * 3
-        for ox, sx in enumerate(xs):
-            out[o + ox * 3:o + ox * 3 + 3] = row[sx * 3:sx * 3 + 3]
-    return max_w, nh, bytes(out)
-
 
 class Handler(socketserver.StreamRequestHandler):
     daemon: Daemon
 
     def handle(self):
         try:
-            pid, uid, _gid = auth.peer_cred(self.request)
+            pid, uid, _gid = peer_cred(self.request)
         except OSError:
             return
-        state: Dict[str, Any] = {"peer_pid": pid, "viewer_of": []}   # shared with per-request copies
+        state: Dict[str, Any] = {"peer_pid": pid}
         wlock = threading.Lock()
         sub = None
         pump: Optional[threading.Thread] = None
         q: "queue.Queue" = queue.Queue(maxsize=1000)
-        failures = 0
 
         def send(obj):
             data = (json.dumps(obj, separators=(",", ":")) + "\n").encode()
@@ -677,52 +641,19 @@ class Handler(socketserver.StreamRequestHandler):
                     err(None, "E_BAD_REQUEST", "invalid JSON request")
                     continue
                 try:
-                    st = state
-                    if req.get("token") is not None:
-                        # per-request credential (stateless clients); authenticates this request only
-                        st = dict(state)
-                        st["viewer_of"] = state.setdefault("viewer_of", [])   # shared: attach counts live per connection
-                        try:
-                            st["principal"] = self.daemon.creds.authenticate(req["token"], pid)
-                        except AuthError as e:
-                            self.daemon.audit.write("auth.failed", code=e.code, peer_pid=pid, method=method)
-                            raise ManagerError(e.code, e.message)
+                    st = dict(state, identity=req.get("agent"))      # the envelope of this request only
                     if method == "events.subscribe":
-                        pr = st.get("principal")
-                        try:
-                            auth.authorize(pr, method, params, self.daemon._resolve_id, self.daemon.creds)
-                        except AuthError as e:
-                            self.daemon.audit.write("auth.denied", method=method, code=e.code,
-                                                    **self.daemon._audit_ctx(pr, st))
-                            raise ManagerError(e.code, e.message)
                         if sub is None:
-                            ids = []
-                            for ref in params.get("workspaces") or []:
-                                wid = self.daemon._resolve_id(ref)
-                                if pr is not None and not pr.is_admin and wid != pr.ws_id:
-                                    raise ManagerError("E_FORBIDDEN", "a workspace credential can only "
-                                                       "subscribe to its own workspace")
-                                ids.append(wid or ref)
-                            if pr is not None and not pr.is_admin:
-                                ids = [pr.ws_id]          # always filtered to the bound workspace
+                            ids = [self.daemon._resolve_id(ref) or ref for ref in params.get("workspaces") or []]
                             sub = self.daemon.bus.subscribe(q, ids, params.get("types"))
 
-                            def run(principal=pr):
+                            def run():
                                 while True:
                                     ev = q.get()
                                     if ev is None:
                                         return
                                     try:
-                                        if principal is not None:
-                                            self.daemon.creds.still_valid(principal)
                                         send(ev)
-                                    except AuthError:
-                                        try:
-                                            send({"v": API_VERSION, "event": "auth.revoked",
-                                                  "data": {"reason": "credential revoked or expired"}})
-                                        except OSError:
-                                            pass
-                                        return
                                     except OSError:
                                         return
                             pump = threading.Thread(target=run, daemon=True)
@@ -730,19 +661,9 @@ class Handler(socketserver.StreamRequestHandler):
                         send({"v": API_VERSION, "id": rid, "ok": True, "result": {"subscribed": True}})
                         continue
                     result = self.daemon.handle(method, params, st)
-                    failures = 0
                     send({"v": API_VERSION, "id": rid, "ok": True, "result": result})
-                except ManagerError as e:
-                    if e.code in ("E_UNAUTHENTICATED", "E_TOKEN_EXPIRED"):
-                        failures += 1
-                        time.sleep(min(0.1 * failures, 1.0))      # slow down guessing
+                except (ManagerError, NativeError) as e:
                     err(rid, e.code, e.message)
-                    if failures >= 10:
-                        break
-                except WindowError as e:
-                    err(rid, e.code, e.message)
-                except SessionError as e:
-                    err(rid, "E_SESSION", str(e))
                 except (KeyError, ValueError, TypeError) as e:
                     err(rid, "E_BAD_ARGS", f"bad arguments: {e!r}")
                 except OSError as e:
@@ -756,34 +677,46 @@ class Handler(socketserver.StreamRequestHandler):
             if sub is not None:
                 self.daemon.bus.unsubscribe(sub)
                 q.put(None)
-            for wid in state.get("viewer_of", []):
-                ws = self.daemon.mgr.workspaces.get(wid)
-                if ws:
-                    ws.viewers = max(0, ws.viewers - 1)
-                    self.daemon.bus.emit("viewer.detached", {"id": ws.id, "name": ws.name, "viewers": ws.viewers})
 
 
 class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
+    request_queue_size = socket.SOMAXCONN    # tool calls run in parallel, each on a connection of its own
     allow_reuse_address = True
-    audit: Optional[auth.AuditLog] = None
 
     def verify_request(self, request, client_address):
-        """Kernel-verified peer check: only processes of the daemon's own user may talk to the API."""
+        """Only processes of the daemon's own user (you) may talk to the API."""
         try:
-            pid, uid, _ = auth.peer_cred(request)
+            _pid, uid, _ = peer_cred(request)
         except OSError:
             return False
-        if uid != os.getuid():
-            if self.audit:
-                self.audit.write("auth.refused_uid", peer_uid=uid, peer_pid=pid)
-            return False
-        return True
+        return uid == os.getuid()
+
+
+def _lock_instance(sock: str, wait: float = 5.0) -> Optional[int]:
+    """The exclusive right to be the daemon of this base directory, held (as an open file) for the process's life.
+    None: another daemon has it. Waits a little for one that is just going away."""
+    from . import service
+    fd = os.open(os.path.join(paths.base_dir(), "daemon.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    end = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= end or service.alive(sock):
+                os.close(fd)
+                return None
+            time.sleep(0.05)
 
 
 def serve(foreground: bool = True) -> int:
     paths.ensure_private_dir(paths.base_dir())
     sock = paths.api_socket()
+    lock = _lock_instance(sock)          # before anything is probed, removed or initialised
+    if lock is None:
+        print("agent-workspacesd already running", file=sys.stderr)
+        return 1
     # refuse to start if another daemon answers
     if os.path.exists(sock):
         probe = socket.socket(socket.AF_UNIX)
@@ -799,7 +732,6 @@ def serve(foreground: bool = True) -> int:
     Handler.daemon = d
     old = os.umask(0o177)
     srv = Server(sock, Handler)
-    srv.audit = d.audit
     os.umask(old)
     os.chmod(sock, 0o600)
     stop = threading.Event()
@@ -815,12 +747,12 @@ def serve(foreground: bool = True) -> int:
         f.write(str(os.getpid()))
     idle = float(os.environ.get("AW_IDLE_EXIT_SECONDS") or 0)
     if idle > 0:
-        # A daemon started on demand by an agent's MCP server exits by itself after being idle (no workspace) for this
+        # A daemon started on demand by an agent's MCP server exits by itself after being idle (nothing running) for this
         # long: no persistent process is left behind when nobody uses it. Workspaces are never touched by this.
         def idle_watch():
             since = None
             while not stop.wait(min(15.0, max(idle / 2, 0.5))):
-                if d.mgr.workspaces:
+                if d.mgr.busy():
                     since = None
                 elif since is None:
                     since = time.time()
