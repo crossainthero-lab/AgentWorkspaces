@@ -55,7 +55,7 @@ The agent row sits above your desktops. Super shows the overview, with one thumb
 
 ## Limits
 
-* X11-only apps are not supported in an agent workspace. Apps get no X11: `WAYLAND_DISPLAY` points at the workspace's relay socket.
+* X11 apps run in an agent workspace on the agent's desktop, with no flags or wrappers. They need `xwayland` and `xwayland-satellite` (see [limitations](docs/limitations.md)). Wayland and X11 apps share one workspace.
 * An app that hands its window to an already-running instance (a browser already running on the same profile, or `gnome-text-editor` already open) opens that window on your desktop, not on the agent's.
 * The extension is loaded only after one log out and log in.
 

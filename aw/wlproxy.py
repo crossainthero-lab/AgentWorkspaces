@@ -357,6 +357,7 @@ class Relay:
         self.globals: Dict[int, str] = {}             # announced to the app: name -> interface (what it may bind)
         self.surfaces: Dict[int, Surface] = {}
         self.xdg: Dict[int, int] = {}                 # xdg_surface -> wl_surface
+        self.subsurfaces: Dict[int, List[int]] = {}   # wl_subsurface -> [wl_surface, parent wl_surface, x, y]
         self.geom: Dict[int, Tuple[int, int, int, int]] = {}   # xdg_surface -> window geometry
         self.role_of_xdg: Dict[int, Tuple[str, int]] = {}      # xdg_surface -> ("toplevel"|"popup", id)
         self.toplevels: Dict[int, Toplevel] = {}
@@ -492,6 +493,14 @@ class Relay:
         elif key == ("wl_surface", "destroy"):
             self.surfaces.pop(obj, None)
             self._forget_surface(obj)
+        elif key == ("wl_subcompositor", "get_subsurface"):
+            self.subsurfaces[args[0]] = [args[1], args[2], 0, 0]
+        elif key == ("wl_subsurface", "set_position"):
+            sub = self.subsurfaces.get(obj)
+            if sub:
+                sub[2:] = args[:2]
+        elif key == ("wl_subsurface", "destroy"):
+            self.subsurfaces.pop(obj, None)
         elif key == ("xdg_wm_base", "get_xdg_surface"):
             self.xdg[args[0]] = args[1]
             s = self.surfaces.get(args[1])
@@ -735,6 +744,9 @@ class Relay:
             for k, v in list(table.items()):
                 if v == sid:
                     table[k] = None
+        for k, v in list(self.subsurfaces.items()):
+            if v[0] == sid:
+                del self.subsurfaces[k]
         if self.agent_kbd_surface == sid:
             self.agent_kbd_surface = None
         if self.grab_surface and self.grab_surface[0] == sid:
@@ -815,7 +827,17 @@ class Relay:
         g = self.geom.get(xdg_id)
         if g:
             return g
-        return (0, 0) + tuple(fallback_size)
+        # no geometry set: it is the bounds of the surface and its subsurfaces, as Mutter computes it
+        # (xwayland-satellite draws its titlebar as a subsurface above the window and sets none)
+        kids = self._mapped_children(self.xdg.get(xdg_id))
+        x = min([0] + [k[1] for k in kids])
+        y = min([0] + [k[2] for k in kids])
+        w, h = fallback_size
+        return (x, y, w - x, h - y)
+
+    def _mapped_children(self, parent: Optional[int]) -> List[Tuple[int, int, int]]:
+        return [(s, x, y) for s, p, x, y in self.subsurfaces.values()
+                if p == parent and (kid := self.surfaces.get(s)) is not None and kid.has_buffer]
 
     def popup_origin(self, p: Popup, tl_origin: Dict[int, Tuple[float, float]]) -> Optional[Tuple[float, float]]:
         """Screen position of the popup's WINDOW GEOMETRY origin (configure x/y are relative to the parent's)."""
@@ -896,7 +918,12 @@ class Relay:
                 continue
             t = self.toplevels[tid]
             gx, gy, _gw, _gh = self._geom(t.xdg, t.size)
-            return (self.xdg[t.xdg], x - fx + gx, y - fy + gy, "toplevel", tid)
+            sx, sy = x - fx + gx, y - fy + gy
+            if t.xdg not in self.geom and (sx < 0 or sy < 0):
+                for kid, kx, ky in self._mapped_children(self.xdg[t.xdg]):
+                    if kx <= sx and ky <= sy and (kx < 0 or ky < 0):
+                        return (kid, sx - kx, sy - ky, "subsurface", tid)
+            return (self.xdg[t.xdg], sx, sy, "toplevel", tid)
         return None
 
     def dismiss_agent_popups(self) -> int:
@@ -996,6 +1023,8 @@ class Relay:
                     self.pointer_button(button, False)
             if action in ("click", "down") and kind == "toplevel":
                 self.agent_kbd_surface = surface
+            elif action in ("click", "down") and kind == "subsurface" and rid in self.toplevels:
+                self.agent_kbd_surface = self.xdg.get(self.toplevels[rid].xdg)     # keys go to the window itself
         elif action == "scroll":
             self.pointer_scroll(float(req.get("dx", 0)), float(req.get("dy", 0)))
         return {"hit": {"kind": kind, "surface": surface, "x": round(sx, 1), "y": round(sy, 1), "id": rid}}
@@ -1106,6 +1135,7 @@ _WATCHED_REQUESTS = {
     ("wl_registry", "bind"), ("wl_data_offer", "receive"), ("zwp_primary_selection_offer_v1", "receive"),
     ("gtk_surface1", "set_dbus_properties"), ("gtk_surface1", "set_a11y_properties"),
     ("gtk_surface1", "request_focus"), ("gtk_shell1", "notify_launch"), ("gtk_shell1", "set_startup_id"),
+    ("wl_subcompositor", "get_subsurface"), ("wl_subsurface", "set_position"), ("wl_subsurface", "destroy"),
 }
 # every request with which an app can ask the Shell to switch your view and keyboard to one of its windows
 _ACTIVATION_REQUESTS = {("xdg_activation_v1", "activate"), ("gtk_surface1", "present"),
@@ -1274,7 +1304,7 @@ def run_relay(client: socket.socket, upstream_path: str, ctl_dir: Optional[str],
 
 
 def serve(listen_path: str, upstream_path: str, ctl_dir: Optional[str], log_path: Optional[str] = None,
-          upstream_exe: Optional[str] = None) -> int:
+          upstream_exe: Optional[str] = None, with_x11: bool = False) -> int:
     """Accept app connections on `listen_path`; one forked relay per connection."""
     load_registry()
     logf = open(log_path, "a", buffering=1) if log_path else sys.stderr
@@ -1287,6 +1317,12 @@ def serve(listen_path: str, upstream_path: str, ctl_dir: Optional[str], log_path
 
     if ctl_dir:
         os.makedirs(ctl_dir, mode=0o700, exist_ok=True)
+    xd = None
+    if with_x11:
+        # before the Wayland socket exists: whoever waits for that socket finds the display ready too
+        from . import x11
+        xd = x11.Display(os.path.dirname(os.path.abspath(listen_path)), listen_path, log)
+        xd.open()
     try:
         os.unlink(listen_path)
     except FileNotFoundError:
@@ -1309,8 +1345,9 @@ def serve(listen_path: str, upstream_path: str, ctl_dir: Optional[str], log_path
     log(f"listening on {listen_path} -> {upstream_path}")
     try:
         while not stop["v"]:
+            xsocks = xd.waiting_on() if xd else []
             try:
-                r, _, _ = __import__("select").select([lsock], [], [], 1.0)
+                r, _, _ = __import__("select").select([lsock, *xsocks], [], [], 1.0)
             except InterruptedError:
                 r = []
             while True:     # reap
@@ -1320,8 +1357,13 @@ def serve(listen_path: str, upstream_path: str, ctl_dir: Optional[str], log_path
                     break
                 if pid == 0:
                     break
+                if xd is not None and pid == xd.pid:
+                    xd.on_exit(_st)
                 children.pop(pid, None)
-            if not r:
+            for xs in xsocks:
+                if xs in r and not stop["v"]:
+                    xd.on_client(xs)
+            if lsock not in r:
                 continue
             try:
                 conn, _ = lsock.accept()
@@ -1336,6 +1378,8 @@ def serve(listen_path: str, upstream_path: str, ctl_dir: Optional[str], log_path
             pid = os.fork()
             if pid == 0:
                 lsock.close()
+                if xd is not None:
+                    xd.close_in_child()
                 signal.signal(signal.SIGINT, signal.SIG_DFL)
                 code = 1
                 try:
@@ -1348,6 +1392,8 @@ def serve(listen_path: str, upstream_path: str, ctl_dir: Optional[str], log_path
             conn.close()
             children[pid] = time.time()
     finally:
+        if xd is not None:
+            xd.close()
         lsock.close()
         try:
             os.unlink(listen_path)
@@ -1393,10 +1439,11 @@ def main(argv=None):
     sv.add_argument("--workspace", help="the AgentWorkspaces workspace this relay serves (the GNOME extension reads it "
                     "from the command line to recognise the windows)")
     sv.add_argument("--upstream-exe", help="refuse to relay unless the upstream socket is served by this program")
+    sv.add_argument("--x11", action="store_true", help="give the workspace an X display (Xwayland, started on demand)")
     ck = sub.add_parser("check", help="list the interfaces the relay can pass through")
     a = ap.parse_args(argv)
     if a.cmd == "serve":
-        return serve(a.listen, a.upstream, a.ctl_dir, a.log, a.upstream_exe)
+        return serve(a.listen, a.upstream, a.ctl_dir, a.log, a.upstream_exe, a.x11)
     if a.cmd == "check":
         reg = load_registry()
         for n in sorted(reg):

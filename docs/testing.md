@@ -8,6 +8,8 @@ Unit tests need no compositor. Integration tests start real daemons and real app
 timeout 300 python3 -m unittest discover -s tests/unit -t .
 ```
 
+`test_x11.py` covers the X11 path (`aw/x11.py`) without a compositor.
+
 ## Integration tests (`tests/integration/`)
 
 | module | state |
@@ -27,6 +29,7 @@ From `gnome-extension/`. Each harness needs `gnome-shell`, `dbus-daemon`, `glib-
 | `python3 -I tests/run_layers.py --out DIR` | the agent row: overview, popup, navigation, animation, two monitors |
 | `python3 -I tests/run_relogin.py --out DIR` | logging out and in, and the lock screen |
 | `python3 -I tests/run_isolated.py [--out DIR]` | the extension alone: settings after a crash, lock screen, disable, migration |
+| `python3 -I tests/run_x11.py --out DIR [--satellite PATH] [--electron DIR]` | X11 apps on the agent desktop, with real apps in the isolated headless GNOME Shell |
 
 Tiling Shell's `too much recursion` error after a re-enable is ignored by the harnesses only after a disable.
 

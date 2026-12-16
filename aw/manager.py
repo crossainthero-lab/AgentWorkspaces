@@ -28,7 +28,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-from . import paths
+from . import paths, x11
 from .native import NativeError, NativeSession, NativeWindowManager
 from .shellapi import ShellApi
 
@@ -439,16 +439,22 @@ class Manager:
         return env
 
     def app_env(self, ws: Workspace, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-        """Your environment, except where the window goes: the workspace's relay instead of the Shell's display, and no
-        X11 (an X11 window would reach your desktop's Xwayland directly, around the relay)."""
+        """Your environment, except where the windows go: the workspace's relay instead of the Shell's display, and the
+        workspace's own X display instead of yours (never yours: an X11 window would open on your desktop). Toolkits
+        prefer Wayland and fall back to X11."""
         env = self._user_env()
-        for k in ("DISPLAY", "WAYLAND_SOCKET", "DESKTOP_STARTUP_ID", "XDG_ACTIVATION_TOKEN"):
+        for k in ("WAYLAND_SOCKET", "DESKTOP_STARTUP_ID", "XDG_ACTIVATION_TOKEN"):
             env.pop(k, None)
         env.update(extra or {})
-        env.update({"WAYLAND_DISPLAY": ws.socket, "XDG_SESSION_TYPE": "wayland", "GDK_BACKEND": "wayland",
-                    "QT_QPA_PLATFORM": "wayland", "MOZ_ENABLE_WAYLAND": "1", "SDL_VIDEODRIVER": "wayland",
-                    "ELECTRON_OZONE_PLATFORM_HINT": "wayland", "GTK_USE_PORTAL": "0"})
-        env.pop("DISPLAY", None)
+        xenv = x11.client_env(ws.rt)
+        env.update({"WAYLAND_DISPLAY": ws.socket, "XDG_SESSION_TYPE": "wayland",
+                    "GDK_BACKEND": "wayland,x11" if xenv else "wayland",
+                    "QT_QPA_PLATFORM": "wayland;xcb" if xenv else "wayland",
+                    "SDL_VIDEODRIVER": "wayland,x11" if xenv else "wayland",
+                    "MOZ_ENABLE_WAYLAND": "1", "ELECTRON_OZONE_PLATFORM_HINT": "wayland", "GTK_USE_PORTAL": "0"})
+        for k in ("DISPLAY", "XAUTHORITY"):
+            env.pop(k, None)
+        env.update(xenv)
         return env
 
     def _wrap(self, ws: Workspace, unit: str, env: Dict[str, str], argv: List[str], cwd: Optional[str] = None,
@@ -524,7 +530,7 @@ class Manager:
                 # relay (and so the windows of this workspace's apps) from its command line.
                 relay_argv = [sys.executable, "-m", "aw.wlproxy", "serve", "--listen", ws.socket,
                               "--upstream", upstream, "--ctl-dir", os.path.join(ws.rt, "relays"),
-                              "--log", os.path.join(ws.dir, "relay.log"), "--workspace", ws.id]
+                              "--log", os.path.join(ws.dir, "relay.log"), "--workspace", ws.id, "--x11"]
                 if not os.environ.get("AW_HOST_WAYLAND"):
                     relay_argv += ["--upstream-exe", "gnome-shell"]
                 log = open(os.path.join(ws.dir, "compositor.log"), "ab")
@@ -1016,6 +1022,7 @@ class Manager:
             "owner": ({"kind": ws.owner.get("kind"), "project": str(ws.owner.get("project") or "").split("#")[0],
                        "held": self.held(ws)} if ws.owner else None),
             "window_policy": ws.window_policy,
+            "x11": x11.describe(ws.rt) if ws.state == "running" else None,
             "activity": {"last_action": ws.last_action, "last_action_at": ws.last_action_at or None,
                          "idle_seconds": (now - ws.last_action_at) if ws.last_action_at else None,
                          "window_count": len(wins), "focused_window": focused["title"] if focused else None},

@@ -395,7 +395,7 @@ class Serve(unittest.TestCase):
     def test_options_reach_serve(self):
         with mock.patch.object(wlproxy, "serve", return_value=0) as serve:
             self.assertEqual(wlproxy.main(["serve", "--listen", "/l", "--upstream", "/u"]), 0)
-        self.assertEqual(serve.call_args.args, ("/l", "/u", None, None, None))
+        self.assertEqual(serve.call_args.args, ("/l", "/u", None, None, None, False))
 
     def test_a_served_relay_filters_and_ends_a_bad_connection(self):
         tmp = tempfile.mkdtemp(prefix="awwl-")

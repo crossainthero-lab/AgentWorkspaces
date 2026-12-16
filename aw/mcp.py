@@ -24,7 +24,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
-from . import __version__, apps as appsmod, mcp_ext, vision
+from . import __version__, apps as appsmod, mcp_ext, vision, x11
 from .client import ApiError, Client
 from .mcp_ext import _t
 
@@ -265,12 +265,33 @@ class Server:
         except ApiError:
             return None
 
-    def _after_launch(self, c, ws: str, a: Dict[str, Any], head: str, before: int) -> List[Dict[str, Any]]:
+    def _after_launch(self, c, ws: str, a: Dict[str, Any], head: str, before: int,
+                      app: Optional[int] = None) -> List[Dict[str, Any]]:
         if a.get("screenshot") is False:
             time.sleep(1.5)
-            return self._text(head)
+            return self._text(head + self._no_window_note(c, ws, app, before))
         self._wait_first_window(c, ws, before)
+        head += self._no_window_note(c, ws, app, before)
         return self._shot_parts(self._shot(c, ws, {}), prefix=head + "; ")
+
+    def _no_window_note(self, c, ws: str, app: Optional[int], before: int) -> str:
+        """What the app said, when it ended without ever showing a window."""
+        count = self._window_count(c, ws)
+        if app is None or count is None or count > before:
+            return ""
+        try:
+            r = c.call("exec.status", workspace=ws, job=app)
+            if r.get("running") or r.get("exit_code") in (0, None):
+                return ""
+            output = str(r.get("output") or "").strip()
+            note = f"\nIt opened no window and exited with code {r['exit_code']}."
+            if output:
+                note += " Its output ends with:\n" + output[-800:]
+            state = next((w.get("x11") for w in c.call("workspace.list")["workspaces"] if w.get("name") == ws), None)
+            why = x11.hint(output, state or {})
+            return note + ("\n" + why if why else "")
+        except Exception:  # noqa: BLE001  (a diagnosis must never turn a launch into an error)
+            return ""
 
     def _wait_first_window(self, c, ws: str, before: int, timeout: float = 6.0) -> None:
         end = time.monotonic() + timeout
@@ -301,7 +322,7 @@ class Server:
         before = self._window_count(c, ws) or 0
         r = c.call("workspace.launch", workspace=ws, argv=argv, cwd=a.get("cwd"))
         head = f"launched {label} (app {r['app']}, pid {r['pid']}) in workspace {ws}"
-        return self._after_launch(c, ws, a, head, before)
+        return self._after_launch(c, ws, a, head, before, r["app"])
 
     # ---- tools
     def _list_workspaces(self, c) -> List[Dict[str, Any]]:

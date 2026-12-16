@@ -29,7 +29,8 @@ class InstallService(unittest.TestCase):
         self.env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": self.home, "XDG_CONFIG_HOME": os.path.join(self.home, ".config"),
                     "XDG_DATA_HOME": os.path.join(self.home, ".local", "share"), "LANG": "C.UTF-8",
                     "XDG_RUNTIME_DIR": os.path.join(self.tmp, "rt"), "AW_BASE_DIR": os.path.join(self.tmp, "base"),
-                    "XDG_STATE_HOME": os.path.join(self.home, "state"), "AW_NO_AUTOSTART": "1"}
+                    "XDG_STATE_HOME": os.path.join(self.home, "state"), "AW_NO_AUTOSTART": "1",
+                    "AW_NO_X11_BUILD": "1"}
         self.prefix = os.path.join(self.tmp, "prefix")
         self.unit = os.path.join(self.home, ".config", "systemd", "user", "agent-workspaces.service")
 
