@@ -15,7 +15,9 @@ Log out and back in once, so GNOME Shell loads the extension, then enable it:
 gnome-extensions enable agent-workspaces@agentworkspaces.dev
 ```
 
-Uninstall with `./uninstall.sh`; the extension is removed with `gnome-extension/install.sh --uninstall`.
+X11 applications need `xwayland` (`sudo apt install xwayland`) and `xwayland-satellite`. `./install.sh` uses one already on the PATH, takes one with `--xwayland-satellite FILE`, or builds v0.8.3 with cargo. Without it, everything except X11 applications works.
+
+Uninstall with `./uninstall.sh`; the extension is removed with `gnome-extension/install.sh --uninstall`. Upgrading from 0.4.0: see [docs/RELEASE.md](docs/RELEASE.md).
 
 ## Usage
 
@@ -55,7 +57,7 @@ The agent row sits above your desktops. Super shows the overview, with one thumb
 
 ## Limits
 
-* X11 apps run in an agent workspace on the agent's desktop, with no flags or wrappers. They need `xwayland` and `xwayland-satellite` (see [limitations](docs/limitations.md)). Wayland and X11 apps share one workspace.
+* X11 apps run in an agent workspace on the agent's desktop, with no flags or wrappers. They need `xwayland` and `xwayland-satellite` (see [limitations](docs/limitations.md)). Wayland and X11 apps share one workspace. Tested applications are listed in [docs/compatibility.md](docs/compatibility.md).
 * An app that hands its window to an already-running instance (a browser already running on the same profile, or `gnome-text-editor` already open) opens that window on your desktop, not on the agent's.
 * The extension is loaded only after one log out and log in.
 

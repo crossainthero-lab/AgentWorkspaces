@@ -1,6 +1,6 @@
 # Status
 
-Version 0.4.0.
+Version 0.4.1.
 
 AgentWorkspaces is corrected from a sandbox and security product into a desktop workspace manager. Agents run natively as the user; the only separation is graphical, with each agent's windows on its own GNOME Shell workspace through the extension and the per-workspace Wayland relay. The labwc backend, contained environments, guard hooks, tokens and grants, browser profile grants, private audio, the GTK viewer, bubblewrap and XWayland-per-workspace are removed.
 
@@ -11,7 +11,7 @@ AgentWorkspaces is corrected from a sandbox and security product into a desktop 
 Installed on the workstation (daemon 0.4.0). The live GNOME Shell still runs the previous extension until you log out and in once: until then workspaces cannot start (E_NO_SHELL).
 
 2026-12-16, X11 apps in agent workspaces (one on-demand Xwayland per workspace, `aw/x11.py`):
-Test host, isolated headless GNOME Shell, `run_x11` 44/44 (xclock, xeyes, xev, GTK3 X11-only, GTK4/X11, Qt/X11, Chrome/X11, Electron 45/X11, hardware GL, two workspaces at once, switching, recovery after the X server is killed). Unit tests pass except `test_inherited_socket_must_be_loopback`, which fails on the test host without this change too. `run_native` was not re-run to completion (the test host was saturated by other jobs).
+Test host, isolated headless GNOME Shell, `run_x11` 44/44 (xclock, xeyes, xev, GTK3 X11-only, GTK4/X11, Qt/X11, Chrome/X11, Electron 45/X11, hardware GL, two workspaces at once, switching, recovery after the X server is killed). `run_native` 40/40 on the same tree. Unit tests pass, including `test_inherited_socket_must_be_loopback` after a test-only fix (it bound a wildcard socket it never used, which fails on hosts that have run out of ephemeral ports).
 Workstation, live GNOME session, NVIDIA 595: direct GL rendering on the RTX 4060 Ti, agent click and typing in xev and Chrome/X11, a GTK4 Wayland app unchanged, no window added to the user's `:0`.
 Idle workspace 10.8 -> 10.9 MiB PSS; after the first X11 app 58 MiB. Wayland launch 383 -> 387 ms median; X11 launch 201 ms cold, 75 ms warm.
 The installer's cargo build branch has not been run end to end (installed here with `--xwayland-satellite`).

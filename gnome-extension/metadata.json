@@ -7,7 +7,7 @@
   ],
   "settings-schema": "org.gnome.shell.extensions.agent-workspaces",
   "url": "https://github.com/crossainthero-lab/AgentWorkspaces",
-  "version-name": "0.3.0",
+  "version-name": "0.4.1",
   "session-modes": [
     "user",
     "unlock-dialog"
