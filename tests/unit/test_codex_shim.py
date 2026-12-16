@@ -300,8 +300,10 @@ class RefusalTest(unittest.TestCase):
             self.assertIn("loopback only", err)
 
     def test_inherited_socket_must_be_loopback(self):
+        # Unbound on purpose: a wildcard bind needs a free ephemeral port, which hosts
+        # with tens of thousands of open sockets do not have (EADDRINUSE). An unbound
+        # socket reports the same ('0.0.0.0', 0) address, and Server refuses it before use.
         with socket.socket() as s:
-            s.bind(("0.0.0.0", 0))  # never listens, so nothing is exposed
             with self.assertRaisesRegex(ValueError, "loopback only"):
                 codex_shim.Server("127.0.0.1:0", "http://127.0.0.1:1/v1", s)
 
